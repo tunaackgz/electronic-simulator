@@ -1903,7 +1903,7 @@ function saveUpload() {
 function fileMenu(anchor) {
   openMenu(anchor, [
     { label: "New empty schematic", act: () => useDoc(emptyDoc()) }, { label: "Example: LMH6629 gain-of-10 amplifier", act: () => useDoc(demoDoc()) }, { sep: 1 },
-    { label: "Open (JSON file)…", act: openFile }, { label: "Save / export (JSON)…", act: exportDlg }, { label: "Export PDF (schematic + graphs)", sub: "Ctrl P", act: exportPDF }, { label: "Import (paste)…", act: importDlg }, { sep: 1 },
+    { label: "Open (JSON file)…", act: openFile }, { label: "Save project as… (JSON)", sub: "Ctrl S", act: exportDlg }, { label: "Export PDF (schematic + graphs)", sub: "Ctrl P", act: exportPDF }, { label: "Import (paste)…", act: importDlg }, { sep: 1 },
     { label: "Upload a model file…", act: () => uploadDialog("") }, { label: "Show netlist", act: showNetlist }, { label: "Simulation log", act: showLog }, { sep: 1 },
     { label: "About TunaSimLab…", act: showAbout }
   ]);
@@ -1917,15 +1917,26 @@ function editMenu(anchor) {
     { label: "Select all", sub: "Ctrl A", act: () => { if (!isShown("sch")) showTab("sch"); selectAll(); } }, { label: "Rotate", sub: "Space", act: rotateSel, dis: !has }, { label: "Mirror", sub: "X", act: mirrorSel, dis: !has }
   ]);
 }
-function useDoc(d) { doc = d; fixLayout(); sel.clear(); segSel = null; tidy(); undoS = []; redoS = []; for (const k in RES) delete RES[k]; for (const k in VS) delete VS[k]; opRes = null; [...views.keys()].forEach(k => { if (k !== "sch") { views.get(k).remove(); views.delete(k); } }); netCache = null; fitted = false; persist(); renderWork(); updUndo(); }
-function openFile() { const i = document.createElement("input"); i.type = "file"; i.accept = ".json,.txt"; i.onchange = async () => { const f = i.files[0]; if (f) loadJSON(await f.text()); }; i.click(); }
+function useDoc(d) { doc = d; setTimeout(showProjName); fixLayout(); sel.clear(); segSel = null; tidy(); undoS = []; redoS = []; for (const k in RES) delete RES[k]; for (const k in VS) delete VS[k]; opRes = null; [...views.keys()].forEach(k => { if (k !== "sch") { views.get(k).remove(); views.delete(k); } }); netCache = null; fitted = false; persist(); renderWork(); updUndo(); }
+function openFile() { const i = document.createElement("input"); i.type = "file"; i.accept = ".json,.txt"; i.onchange = async () => { const f = i.files[0]; if (f && loadJSON(await f.text()) && !doc.name) { doc.name = cleanName(f.name); persist(); showProjName(); } }; i.click(); }
 function loadJSON(s) {
-  try { const o = JSON.parse(s); const d = migrate(o.doc || o); if (!d) throw 0; (o.userLib || []).forEach(u => { if (!libGet(u.name) && !devGet(u.name)) ULIB.push(u); }); saveULib(); useDoc(d); toast("Schematic loaded."); }
-  catch { toast("That isn't a TunaSimLab JSON file.", true); }
+  try { const o = JSON.parse(s); const d = migrate(o.doc || o); if (!d) throw 0; (o.userLib || []).forEach(u => { if (!libGet(u.name) && !devGet(u.name)) ULIB.push(u); }); saveULib(); useDoc(d); toast("Schematic loaded."); return true; }
+  catch { toast("That isn't a TunaSimLab JSON file.", true); return false; }
 }
+// project name: asked for when saving, kept in the file, used for the JSON / PDF file names and the page title
+const projName = () => (doc && doc.name) || "";
+const cleanName = t => String(t || "").replace(/\.json$/i, "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-").replace(/\s+/g, " ").trim().slice(0, 120);
+function showProjName() { document.title = projName() ? `${projName()} — TunaSimLab` : "TunaSimLab"; }
 function exportDlg() {
-  const s = JSON.stringify({ app: "TunaSimLab", v: 4, doc, userLib: ULIB.filter(u => doc.parts.some(p => p.lib === u.name || p.v.model === u.name)) }, null, 1);
-  openDlg({ title: "Export", body: `<p class="note">JSON with the schematic, probes, graph settings and markers. Keep it, then bring it back with Import or Open.</p><textarea class="code" readonly style="min-height:260px">${esc(s)}</textarea>`, buttons: [{ label: "Close" }, { label: "Save .json file", act: () => { saveFile("TunaSimLab.json", new Blob([s], { type: "application/json" })); } }, { label: "Copy", cls: "pri", act: () => { copyText(s, "Schematic JSON copied."); } }] });
+  const json = () => JSON.stringify({ app: "TunaSimLab", v: 4, doc, userLib: ULIB.filter(u => doc.parts.some(p => p.lib === u.name || p.v.model === u.name)) }, null, 1);
+  openDlg({ title: "Save project", body: `<div class="row"><label for="saveN">File name</label><div style="display:flex;align-items:center;gap:6px"><input id="saveN" value="${esc(projName() || "Untitled")}" spellcheck="false" autocomplete="off" style="flex:1"><span style="color:var(--mut)">.json</span></div></div>
+    <p class="note">Saves the schematic, probes, graph settings and markers. Bring it back with File → Open.</p>
+    <details class="more"><summary>Show the JSON (to copy or paste elsewhere)</summary><textarea class="code" readonly style="min-height:200px;margin-top:8px">${esc(json())}</textarea></details>`,
+    buttons: [{ label: "Cancel" }, { label: "Copy JSON", act: () => { copyText(json(), "Schematic JSON copied."); return false; } },
+      { label: "Save", cls: "pri", act: () => { const inp = $("#saveN", dlg), n = cleanName(inp.value);
+        if (!n) { toast("Enter a file name.", true); inp.focus(); return false; }
+        doc.name = n; persist(); showProjName(); saveFile(n + ".json", new Blob([json()], { type: "application/json" })).then(ok => ok && toast(`Saved as ${n}.json`)); } }] });
+  setTimeout(() => { const i = $("#saveN", dlg); if (i) { i.focus(); i.select(); } }, 40);
 }
 function importDlg() { openDlg({ title: "Import", body: `<textarea class="code" id="impT" placeholder="Paste TunaSimLab JSON here" style="min-height:220px"></textarea>`, buttons: [{ label: "Cancel" }, { label: "Load", cls: "pri", act: () => loadJSON($("#impT", dlg).value) }] }); }
 const focusedGraph = () => gById(focusedId()) || doc.graphs[0] || newGraph("op");
@@ -2820,7 +2831,7 @@ async function exportPDF() {
     }
     const pages = raw.map((r, i) => ({ img: r.img, ops: pdfPage(`${r.title}`, r.sub, r.img, r.sections, i + 1, raw.length) }));
     const blob = buildPDF(pages);
-    if (await saveFile("TunaSimLab.pdf", blob)) toast(`PDF ready: ${pages.length} page${pages.length === 1 ? "" : "s"} (${(blob.size / 1024).toFixed(0)} kB).`);
+    if (await saveFile(`${projName() || "TunaSimLab"}.pdf`, blob)) toast(`PDF ready: ${pages.length} page${pages.length === 1 ? "" : "s"} (${(blob.size / 1024).toFixed(0)} kB).`);
   } catch (e) { console.error(e); toast("PDF export failed: " + (e && e.message || e), true); }
 }
 
@@ -3114,6 +3125,7 @@ document.addEventListener("keydown", e => {
   if (menuEl.classList.contains("on")) { if (k === "Escape") closeMenu(); return; }
   if (mod && kl === "k") { e.preventDefault(); partsBrowser(""); return; }
   if (mod && kl === "p") { e.preventDefault(); exportPDF(); return; }
+  if (mod && kl === "s") { e.preventDefault(); exportDlg(); return; }
   if (typing()) return;
   if (mod && kl === "z") { e.preventDefault(); e.shiftKey ? redo() : undo(); return; }
   if (mod && kl === "y") { e.preventDefault(); redo(); return; }

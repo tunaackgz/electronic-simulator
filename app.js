@@ -1,4 +1,6 @@
 // TunaSimLab — browser circuit simulator (ngspice WASM). Designed by TunaBoy.
+// Copyright (c) 2026 TunaBoy (github.com/tunaackgz). All rights reserved.
+// Free to use; copying, modifying or redistributing this code is not permitted without written permission.
 {
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -1902,7 +1904,8 @@ function fileMenu(anchor) {
   openMenu(anchor, [
     { label: "New empty schematic", act: () => useDoc(emptyDoc()) }, { label: "Example: LMH6629 gain-of-10 amplifier", act: () => useDoc(demoDoc()) }, { sep: 1 },
     { label: "Open (JSON file)…", act: openFile }, { label: "Save / export (JSON)…", act: exportDlg }, { label: "Export PDF (schematic + graphs)", sub: "Ctrl P", act: exportPDF }, { label: "Import (paste)…", act: importDlg }, { sep: 1 },
-    { label: "Upload a model file…", act: () => uploadDialog("") }, { label: "Show netlist", act: showNetlist }, { label: "Simulation log", act: showLog }
+    { label: "Upload a model file…", act: () => uploadDialog("") }, { label: "Show netlist", act: showNetlist }, { label: "Simulation log", act: showLog }, { sep: 1 },
+    { label: "About TunaSimLab…", act: showAbout }
   ]);
 }
 function editMenu(anchor) {
@@ -1932,6 +1935,10 @@ function showNetlist() {
   openDlg({ title: `Netlist — ${g.name}`, wide: true, body: `<pre style="max-height:60vh;overflow:auto">${esc(txt)}</pre>`, buttons: [{ label: "Close" }, { label: "Copy", cls: "pri", act: () => { copyText(txt, "Netlist copied."); } }] });
 }
 let logLines = [["", "No simulation has run yet."]];
+const LEGAL = "© 2026 TunaBoy. All rights reserved. Free to use; copying, modifying or redistributing the code is not permitted. Simulation results are for reference only and come with no warranty.";
+function showAbout() {
+  openDlg({ title: "About TunaSimLab", body: `<p style="margin:0 0 8px"><b>TunaSimLab</b> — browser circuit simulator. Designed by <b>TunaBoy</b>.</p><p style="margin:0 0 8px">${esc(LEGAL)}</p><p class="note" style="margin:0">Simulation engine: ngspice (BSD licence), compiled to WebAssembly. Manufacturer SPICE models remain the property of their manufacturers.</p>`, buttons: [{ label: "Close", cls: "pri" }] });
+}
 function showLog() { openDlg({ title: "Simulation log", wide: true, body: `<pre style="max-height:60vh;overflow:auto">${logLines.map(([c, s]) => `<span class="${c}">${esc(s)}</span>`).join("\n")}</pre>`, buttons: [{ label: "Close", cls: "pri" }] }); }
 const LAYICON = {
   l1: '<rect x="2" y="3" width="28" height="20" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/>',
@@ -2786,7 +2793,7 @@ function pdfPage(title, sub, img, sections, pageNo, total) {
     x += w + gap;
   });
   text(M, M - 14, `TunaSimLab · ${new Date().toLocaleString("en-GB")}`, 7.5, false, "#8b93a1");
-  text(PW - M - 160, M - 14, `Designed by TunaBoy · page ${pageNo}/${total}`, 7.5, false, "#8b93a1");
+  text(PW - M - 200, M - 14, `© 2026 TunaBoy. All rights reserved. · page ${pageNo}/${total}`, 7.5, false, "#8b93a1");
   return o;
 }
 async function exportPDF() {
@@ -3096,6 +3103,7 @@ $("#bWin").onclick = e => winMenu(e.currentTarget);
 $("#bFile").onclick = e => fileMenu(e.currentTarget);
 $("#bEdit").onclick = e => editMenu(e.currentTarget);
 $("#bNet").onclick = showNetlist; $("#bLog").onclick = showLog;
+$("#sig").onclick = showAbout; $("#sig").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showAbout(); } };
 const typing = () => { const a = document.activeElement; return a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT"); };
 document.addEventListener("keyup", e => { if (e.key === "Control" && drag && drag.brk) { drag.brk = false; applyDrag(drag); render(); } });
 document.addEventListener("keydown", e => {

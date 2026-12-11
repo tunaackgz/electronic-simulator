@@ -30,4 +30,13 @@ Designed by TunaBoy.
 | `library.json`, `models.json`, `devices.json` | part library and SPICE models |
 | `TunaSimLab.html` | single-file offline build |
 
-ngspice is distributed under its own (BSD-style) licence. Vendor SPICE models remain the property of their manufacturers.
+## License
+
+**Copyright (c) 2026 TunaBoy. All rights reserved.**
+
+You are welcome to **use** this simulator for free, for personal or professional work.
+You may **not** modify it, copy or re-host its code, redistribute it, or present it as your own work
+without written permission. See [LICENSE](LICENSE) for the full terms.
+
+The ngspice engine is distributed under its own (BSD-style) licence, and manufacturer SPICE models remain
+the property of their manufacturers. Simulation results are provided without warranty.

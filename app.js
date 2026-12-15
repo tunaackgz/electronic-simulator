@@ -35,6 +35,17 @@ const gnum = v => String(+(+v).toPrecision(6));
 const N = normVal;
 
 // ================================================================ libraries
+// generic models of our own, so the basic symbols simulate even without the manufacturers' library
+const GENDEV = {
+  D_GENERIC: { d: "d", s: "Generic small-signal diode", m: ".model D_GENERIC D(IS=4n RS=0.5 N=1.9 CJO=2p M=0.33 TT=5n BV=100 IBV=100u)" },
+  NPN_GENERIC: { d: "npn", s: "Generic small-signal NPN", m: ".model NPN_GENERIC NPN(IS=10f BF=200 VAF=100 IKF=50m BR=3 RB=10 RC=1 CJE=8p CJC=4p TF=0.4n TR=50n)" },
+  PNP_GENERIC: { d: "pnp", s: "Generic small-signal PNP", m: ".model PNP_GENERIC PNP(IS=10f BF=180 VAF=80 IKF=50m BR=3 RB=10 RC=1 CJE=9p CJC=5p TF=0.5n TR=50n)" },
+  NMOS_GENERIC: { d: "nmos", s: "Generic small-signal N-MOSFET (level 1)", m: ".model NMOS_GENERIC NMOS(LEVEL=1 VTO=1.8 KP=0.1 LAMBDA=0.01 RD=1 RS=1 CGSO=40n CGDO=10n CBD=20p)" },
+  PMOS_GENERIC: { d: "pmos", s: "Generic small-signal P-MOSFET (level 1)", m: ".model PMOS_GENERIC PMOS(LEVEL=1 VTO=-1.8 KP=0.05 LAMBDA=0.01 RD=2 RS=2 CGSO=40n CGDO=10n CBD=20p)" },
+  NJF_GENERIC: { d: "njf", s: "Generic N-JFET", m: ".model NJF_GENERIC NJF(VTO=-2 BETA=1.5m LAMBDA=0.01 RD=10 RS=10 CGS=4p CGD=2p IS=1f)" },
+  PJF_GENERIC: { d: "pjf", s: "Generic P-JFET", m: ".model PJF_GENERIC PJF(VTO=2 BETA=1m LAMBDA=0.01 RD=10 RS=10 CGS=5p CGD=2p IS=1f)" } };
+const addGen = m => { Object.entries(GENDEV).forEach(([n, g]) => { if (!m.has(n.toLowerCase())) m.set(n.toLowerCase(), { n, d: g.d, m: g.m, s: g.s, f: "Generic" }); }); return m; };
+const GENFOR = { D: "D_GENERIC", Q: "NPN_GENERIC", M: "NMOS_GENERIC", J: "NJF_GENERIC" };
 const DIODES = { D1N4148: ".model D1N4148 D(IS=2.52n RS=0.568 N=1.752 CJO=4p M=0.4 TT=20n BV=100 IBV=100u)", DIDEAL: ".model DIDEAL D(IS=1e-14 N=1)" };
 let LIB = [], ULIB = [], DEV = new Map();
 try { ULIB = JSON.parse(LS.get("spicelab.lib.v1") || "[]"); } catch { ULIB = []; }
@@ -48,8 +59,56 @@ const saveULib = () => { LS.set("spicelab.lib.v1", JSON.stringify(ULIB)); reinde
 // model texts of the built-in library are a separate, lazily loaded file
 function ensureModels() {
   if (MODELS) return Promise.resolve(MODELS);
-  if (!modelsP) modelsP = loadData("mod-gz", "./models.json", true).then(m => (MODELS = m)).catch(e => { modelsP = null; throw e; });
+  if (!modelsP) modelsP = (libSrc === "bundled" ? loadData("mod-gz", "./models.json", true) : Promise.resolve({})).then(m => (MODELS = m)).catch(e => { modelsP = null; throw e; });
   return modelsP;
+}
+// ================================================================ parts library pack
+// Manufacturer models are not part of the public app (their licences don't allow redistribution). They come either
+// bundled with a personal build, or as a library pack (.zip with library.json, models.json, devices.json) that the
+// user loads once; it is kept in this browser (IndexedDB).
+let libSrc = "none", packInfo = null;
+const idb = () => new Promise((res, rej) => { const r = indexedDB.open("tunasimlab", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+async function kvGet(k) { try { const db = await idb(); return await new Promise((res, rej) => { const q = db.transaction("kv").objectStore("kv").get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } catch { return undefined; } }
+async function kvSet(k, v) { const db = await idb(); await new Promise((res, rej) => { const t = db.transaction("kv", "readwrite"); v === undefined ? t.objectStore("kv").delete(k) : t.objectStore("kv").put(v, k); t.oncomplete = res; t.onerror = () => rej(t.error); }); }
+async function unzip(buf) {
+  const dv = new DataView(buf), u8 = new Uint8Array(buf), out = new Map();
+  let e = buf.byteLength - 22; while (e >= 0 && dv.getUint32(e, true) !== 0x06054b50) e--;
+  if (e < 0) throw new Error("not a zip file");
+  let p = dv.getUint32(e + 16, true); const n = dv.getUint16(e + 10, true);
+  for (let i = 0; i < n; i++) {
+    if (dv.getUint32(p, true) !== 0x02014b50) throw new Error("damaged zip");
+    const meth = dv.getUint16(p + 10, true), csz = dv.getUint32(p + 20, true), nl = dv.getUint16(p + 28, true), xl = dv.getUint16(p + 30, true), cl = dv.getUint16(p + 32, true), lo = dv.getUint32(p + 42, true);
+    const name = new TextDecoder().decode(u8.subarray(p + 46, p + 46 + nl)); p += 46 + nl + xl + cl;
+    if (name.endsWith("/")) continue;
+    const ds = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true), raw = u8.subarray(ds, ds + csz);
+    if (meth === 0) out.set(name, raw.slice());
+    else if (meth === 8) out.set(name, new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer()));
+  }
+  return out;
+}
+function useLibData(lib, dev, mod) {
+  LIB = lib || []; DEV = addGen(new Map((dev || []).map(e => [e.n.toLowerCase(), e]))); if (mod) { MODELS = mod; modelsP = Promise.resolve(mod); }
+  reindexLib(); netCache = null; if (doc) { render(); doc.graphs.forEach(g => isShown(g.id) && drawGraph(g.id)); }
+}
+const libCount = () => LIB.length + DEV.size;
+async function importPack(file) {
+  let files; try { files = await unzip(await file.arrayBuffer()); } catch (e) { toast(`${file.name}: ${e.message}.`, true); return false; }
+  const get = n => { for (const [k, v] of files) if (k.split("/").pop().toLowerCase() === n) return JSON.parse(new TextDecoder().decode(v)); return null; };
+  let lib, mod, dev, meta; try { lib = get("library.json"); mod = get("models.json"); dev = get("devices.json"); meta = get("pack.json") || {}; } catch { toast(`${file.name} is damaged.`, true); return false; }
+  if (!Array.isArray(lib) || !mod || !Array.isArray(dev)) { toast(`${file.name} is not a TunaSimLab parts library pack.`, true); return false; }
+  packInfo = { name: file.name, version: meta.version || "", at: Date.now(), parts: lib.length + dev.length };
+  await kvSet("pack", { lib, mod, dev, info: packInfo }); libSrc = "pack"; useLibData(lib, dev, mod);
+  toast(`Parts library loaded: ${(lib.length + dev.length).toLocaleString("en")} parts. It stays in this browser.`); return true;
+}
+function packDialog() {
+  const st = libSrc === "bundled" ? `Built into this copy of the app — ${libCount().toLocaleString("en")} parts.` : libSrc === "pack" ? `Loaded from <b>${esc(packInfo?.name || "a pack")}</b>${packInfo?.version ? ` (version ${esc(packInfo.version)})` : ""} — ${libCount().toLocaleString("en")} parts, kept in this browser.` : `<span style="color:var(--bad)">Not loaded.</span> Only the generic parts (R, C, L, sources, ideal op-amp, basic diode and transistors) are available.`;
+  openDlg({ title: "Parts library pack", body: `<p style="margin:0 0 10px">${st}</p>
+    <div class="drop" id="pkDrop">Drop the library pack (.zip) here or <label style="color:var(--acc);cursor:pointer;text-decoration:underline">browse<input type="file" id="pkFile" accept=".zip" hidden></label></div>
+    <p class="note">The pack holds the manufacturers' SPICE models (op-amps, transistors, Coilcraft and Murata parts…). Their licences allow using them in a simulator but not publishing them, so the public app ships without them. Load the pack once; this browser remembers it.</p>`,
+    buttons: [...(libSrc === "pack" ? [{ label: "Remove from this browser", cls: "dng", act: async () => { await kvSet("pack", undefined); toast("Library pack removed. Reload the page to finish."); } }] : []), { label: "Close", cls: "pri" }] });
+  const go = async f => { if (f && await importPack(f)) closeDlg(); };
+  const d = $("#pkDrop", dlg); d.addEventListener("dragover", e => { e.preventDefault(); d.classList.add("over"); }); d.addEventListener("dragleave", () => d.classList.remove("over"));
+  d.addEventListener("drop", e => { e.preventDefault(); d.classList.remove("over"); go(e.dataTransfer.files[0]); }); $("#pkFile", dlg).onchange = e => go(e.target.files[0]);
 }
 const modelText = e => e.model || (e.mk && MODELS ? MODELS[e.mk] : null);
 const docNeedsModels = d => !MODELS && (d || doc).parts.some(p => p.t === "lib" && (libGet(p.lib) || {}).mk);
@@ -58,6 +117,7 @@ function devGet(n) {
   const u = ULIB.find(e => (e.kind === "model" || e.kind === "diode") && e.name.toLowerCase() === k);
   if (u) return { n: u.name, d: u.dev || "d", m: u.model, v: u.vd ? 1 : 0, f: "user", s: u.desc || "" };
   if (DIODES[String(n).toUpperCase()]) return { n: String(n).toUpperCase(), d: "d", m: DIODES[String(n).toUpperCase()], s: "DIODE" };
+  const g = GENDEV[String(n).toUpperCase()]; if (g) return { n: String(n).toUpperCase(), d: g.d, m: g.m, s: g.s, f: "generic" };
   return DEV.get(k) || null;
 }
 const userDevs = () => ULIB.filter(e => e.kind === "model").map(e => devGet(e.name));
@@ -151,7 +211,7 @@ const symKind = e => e.kind === "comp" ? "opamp" : e.kind;
 function libPins(e) {
   if (!e) return [];
   if (e.kind === "bjt" || e.kind === "fet") { const pos = { c: [10, -30], b: [-30, 0], e: [10, 30], d: [10, -30], g: [-30, 0], s: [10, 30] }; let k = 0; return e.pins.map((pin, i) => { const role = Object.keys(e.roles).find(r => e.roles[r] === i && pos[r]); const p = role ? pos[role] : [-20 + 30 * (k++), 30]; return { x: p[0], y: p[1], name: e.pinNames[i] || pin, role: role || "x" }; }); }
-  if (e.kind === "bead") return e.pins.map((pin, i) => ({ x: i ? 30 : -30, y: 0, name: e.pinNames[i] || pin, role: "x" }));
+  if (isTwoT(e.kind)) return e.pins.map((pin, i) => ({ x: i ? 30 : -30, y: 0, name: e.pinNames[i] || pin, role: "x" }));
   if (e.kind === "amp") { let k = 0; return e.pins.map((pin, i) => { const role = Object.keys(e.roles).find(r => e.roles[r] === i && AMP_POS[r]); const p = role ? AMP_POS[role] : [-20 + 40 * (k++ % 2), 30]; return { x: p[0], y: p[1], name: e.pinNames[i] || pin, role: role || "x" }; }); }
   if (e.kind === "comp") e = { ...e, kind: "opamp" };
   if (e.kind === "opamp" || e.kind === "fda") {
@@ -172,7 +232,7 @@ const VERT = [{ x: 0, y: -30, name: "+" }, { x: 0, y: 30, name: "−" }];
 const spName = (p, L) => (p.ref.toUpperCase().startsWith(L) ? p.ref : L + p.ref).replace(/[^A-Za-z0-9_]/g, "_");
 function addDev(ctx, p, kinds) {
   const e = devGet(p.v.model);
-  if (!e) throw new Error(`${p.ref}: model “${p.v.model}” not found. Search it in the Parts library or upload the model.`);
+  if (!e) throw new Error(`${p.ref}: model “${p.v.model}” not found. ${libSrc === "none" ? "Load your parts library pack (File → Parts library pack…), or use a generic model (NPN_GENERIC, NMOS_GENERIC, D_GENERIC…)." : "Search it in the Parts library or upload the model."}`);
   if (!kinds.includes(e.d)) throw new Error(`${p.ref}: “${e.n}” is a ${DEVNAME[e.d]}; it does not fit this symbol.`);
   ctx.models.set("dev:" + e.n.toLowerCase(), e.m);
   return e;
@@ -243,7 +303,7 @@ const PDEF = {
       return `X${spName(p, "U")} ${n[1]} ${n[0]} ${n[2]} ${nm}`;
     } },
   lib: { name: "Library part", pre: "U", pins: p => libPins(libGet(p.lib)), box: null, def: {}, val: p => p.lib,
-    line: (p, n, ctx) => { const e = libGet(p.lib); if (!e) throw new Error(`${p.ref}: “${p.lib}” is not in the library`); if (!ctx.models.has(e.name)) { const t = modelText(e); if (!t) throw new Error(`${p.ref}: the model of ${e.name} is still loading — run again in a moment.`); ctx.models.set(e.name, fixPoly(t)); } return `${xName(p)} ${n.join(" ")} ${e.subckt}`; } }
+    line: (p, n, ctx) => { const e = libGet(p.lib); if (!e) throw new Error(`${p.ref}: “${p.lib}” is not in the library${libSrc === "none" ? " — load your parts library pack (File → Parts library pack…)" : ""}`); if (!ctx.models.has(e.name)) { const t = modelText(e); if (!t) throw new Error(`${p.ref}: the model of ${e.name} is still loading — run again in a moment.`); ctx.models.set(e.name, fixPoly(t)); } return `${xName(p)} ${n.join(" ")} ${e.subckt}`; } }
 };
 const NOEL = new Set(["gnd", "label", "vprobe", "dprobe", "note"]);
 // series source resistance: V between an internal node and n−, R from n+ to the internal node
@@ -270,7 +330,7 @@ function diffCol(get, name) {
 }
 const probeVal = (vals, v) => { const m = /^vd\(([^,]+),([^)]+)\)$/.exec(v); if (!m) return vals.get(v) ?? (v === "v(0)" ? 0 : undefined); const a = m[1] === "0" ? 0 : vals.get(`v(${m[1]})`), b = m[2] === "0" ? 0 : vals.get(`v(${m[2]})`); return a === undefined || b === undefined ? undefined : a - b; };
 function partBox(p) {
-  if (p.t === "lib") { const e = libGet(p.lib); if (!e) return [-30, -30, 30, 30]; if (e.kind === "bjt" || e.kind === "fet") return [-30, -30, 20, 30]; if (e.kind === "bead") return [-30, -8, 30, 8]; if (e.kind === "opamp" || e.kind === "fda" || e.kind === "comp" || e.kind === "amp") return [-40, -30, 40, 30]; const b = blockBox(e); return [-40, b[1], 40, b[3]]; }
+  if (p.t === "lib") { const e = libGet(p.lib); if (!e) return [-30, -30, 30, 30]; if (e.kind === "bjt" || e.kind === "fet") return [-30, -30, 20, 30]; if (e.kind === "cap") return [-30, -11, 30, 11]; if (isTwoT(e.kind)) return [-30, -8, 30, 8]; if (e.kind === "opamp" || e.kind === "fda" || e.kind === "comp" || e.kind === "amp") return [-40, -30, 40, 30]; const b = blockBox(e); return [-40, b[1], 40, b[3]]; }
   return PDEF[p.t].box;
 }
 function bjtBody(pnp) { return `<circle class="body" r="18"/><path class="body" d="M-30 0H-10M-10-6L10-18V-30M-10 6L10 18V30"/><path class="body" style="stroke-width:3" d="M-10-12V12"/>` + (pnp ? `<polygon class="fillbody" points="-1,11.4 3.2,18 6.8,12"/>` : `<polygon class="fillbody" points="7,16.2 -0.8,15.6 2.8,9.6"/>`); }
@@ -278,6 +338,7 @@ function libBody(e) {
   if (!e) return `<rect class="body" x="-30" y="-30" width="60" height="60" stroke-dasharray="4 3"/><path class="body" d="M-20-20L20 20M20-20L-20 20"/>`;
   const ps = libPins(e);
   if (e.kind === "bjt") return bjtBody(e.d === "pnp");
+  if (e.kind === "cap") return PDEF.C.body(); if (e.kind === "ind") return PDEF.L.body();
   if (e.kind === "bead") return `<path class="body" d="M-30 0H-13M13 0H30"/><rect class="body" x="-13" y="-6" width="26" height="12" rx="2"/><path class="body" d="M-7-6v12M7-6v12" style="stroke-width:1.2"/>`;
   if (e.kind === "amp") {
     let d = "M-30-25V25L30 0ZM-40 0H-30M30 0H40";
@@ -311,7 +372,9 @@ const partBody = p => p.t === "lib" ? libBody(libGet(p.lib)) : PDEF[p.t].body ? 
 let doc, sel = new Set(), undoS = [], redoS = [], uid = 1;
 const nid = () => "o" + Date.now().toString(36) + (uid++);
 // designator prefix: ferrite beads are FB, other library parts U
-const refPre = p => p.t === "lib" && (libGet(p.lib) || {}).kind === "bead" ? "FB" : PDEF[p.t].pre;
+// two-terminal library parts: ferrite beads and manufacturers' capacitors / inductors
+const isTwoT = k => k === "bead" || k === "cap" || k === "ind";
+const refPre = p => { if (p.t !== "lib") return PDEF[p.t].pre; const k = (libGet(p.lib) || {}).kind; return k === "bead" ? "FB" : k === "cap" ? "C" : k === "ind" ? "L" : PDEF[p.t].pre; };
 const xName = p => "X" + spName(p, refPre(p) || "U");
 function nextRef(pre, taken) {
   let mx = 0; const all = [...doc.parts, ...(taken || [])];
@@ -320,6 +383,7 @@ function nextRef(pre, taken) {
 }
 function mkPart(t, x, y, extra = {}) {
   const p = { id: nid(), t, x, y, rot: 0, mir: false, ref: "", ...extra, v: { ...PDEF[t].def, ...(extra.v || {}) } };
+  if (GENFOR[t] && !(extra.v && extra.v.model) && !devGet(p.v.model)) p.v.model = GENFOR[t];   // no library: generic model
   if (PDEF[t].pre && !extra.ref) p.ref = nextRef(refPre(p));
   return p;
 }
@@ -882,7 +946,7 @@ function textLayout(p) {
   const lk = p.t === "lib" ? (libGet(p.lib) || {}).kind : "";
   if (lk === "fda") out.push(R(b[0] + 34, b[1] - 17, "end"), V(b[0] + 34, b[1] - 4, "end"));
   else if (lk === "block") out.push(R(b[0] + 10, b[1] - 17, "start"), V(b[0] + 10, b[1] - 4, "start"));
-  else if (p.t === "opamp" || (p.t === "lib" && lk !== "bead")) out.push(R(b[2] + 4, b[3] - 14, "start"), V(b[2] + 4, b[3] - 1, "start"));
+  else if (p.t === "opamp" || (p.t === "lib" && !isTwoT(lk))) out.push(R(b[2] + 4, b[3] - 14, "start"), V(b[2] + 4, b[3] - 1, "start"));
   else if (b[2] - b[0] > b[3] - b[1]) { const wr = twidth(ref, 10.5), wv = val ? twidth(val, 11, 500) : 0, gap = val ? 4 : 0, x0 = (b[0] + b[2]) / 2 - (wr + gap + wv) / 2; out.push(R(x0, b[1] - 5, "start"), V(x0 + wr + gap, b[1] - 5, "start")); }
   else out.push(R(b[2] + 5, (b[1] + b[3]) / 2 - 2, "start"), V(b[2] + 5, (b[1] + b[3]) / 2 + 11, "start"));
   return out.filter(t => t.s).map(t => {
@@ -895,7 +959,7 @@ const PINLBL = { vp: "V+", vn: "V−", out: "OUT", outp: "+OUT", outn: "−OUT",
 function pinLabels(p) {
   let ps;
   if (p.t === "opamp") ps = PDEF.opamp.pins(p).map((q, i) => ({ ...q, role: ["inm", "inp", "out"][i] }));
-  else if (p.t === "lib") { const e = libGet(p.lib); if (!e || e.kind === "block" || e.kind === "bjt" || e.kind === "fet" || e.kind === "bead") return ""; ps = libPins(e); if (e.kind === "amp") ps = ps.map(q => q.role === "inp" ? { ...q, role: "in" } : q); }
+  else if (p.t === "lib") { const e = libGet(p.lib); if (!e || e.kind === "block" || e.kind === "bjt" || e.kind === "fet" || isTwoT(e.kind)) return ""; ps = libPins(e); if (e.kind === "amp") ps = ps.map(q => q.role === "inp" ? { ...q, role: "in" } : q); }
   else return "";
   let h = "";
   ps.forEach(q => {
@@ -1834,6 +1898,8 @@ function catalog() {
     { id: "passive", name: "Passives & basics", items: [...BASIC.filter(b => ["R", "C", "L", "gnd", "label"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "Equation block", s: "VARIABLES · cap = 10n, use cap as a value", f: "generic", place: () => setTool("place:eqn") }] },
     { id: "sources", name: "Sources", items: [...BASIC.filter(b => ["VDC", "VAC", "I"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "DC power port", s: "SUPPLY · VCC / +5V on a pin, no source needed", f: "generic", place: () => setTool("place:pwr") }] },
     { id: "probes", name: "Probes", items: [{ n: "Voltage probe", s: "PROBE · net voltage to ground", f: "generic", place: () => setTool("place:vprobe") }, { n: "Current probe", s: "PROBE · series current", f: "generic", place: () => setTool("place:iprobe") }, { n: "Differential probe", s: "PROBE · v(+) − v(−) between two nets", f: "generic", place: () => setTool("place:dprobe") }] },
+    { id: "rfcap", name: "Capacitors — manufacturer models", items: [] },
+    { id: "rfind", name: "Inductors — manufacturer models", items: [] },
     { id: "bead", name: "Ferrite beads", items: [] },
     { id: "opamp", name: "Op-amps — general & precision", items: [{ n: "Ideal op-amp", s: "IC OPAMP ideal · single pole, GBW set", f: "generic", place: () => setTool("place:opamp") }] },
     { id: "opamp-hs", name: "Op-amps — high speed", items: [] },
@@ -1850,7 +1916,7 @@ function catalog() {
     { id: "block", name: "User blocks", items: [] }
   ];
   const by = Object.fromEntries(cats.map(c => [c.id, c]));
-  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), place: () => setTool("place:lib:" + e.name) }));
+  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? "rfind" : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), place: () => setTool("place:lib:" + e.name) }));
   [...userDevs(), ...DEV.values()].forEach(e => { const id = e.d === "d" ? (DTYPE[e.t] || "d-gen") : e.d; by[id].items.push({ n: e.n, s: e.s || DEVNAME[e.d], f: e.f || "", place: () => setTool("place:" + devType(e.d), { v: { model: e.n } }) }); });
   cats.forEach(c => { if (!["passive", "sources", "probes"].includes(c.id)) c.items.sort((a, b) => a.n.localeCompare(b.n, "en", { numeric: true })); c.items.forEach(i => { i.cat = c.name; i.cid = c.id; }); });
   return cats.filter(c => c.items.length || c.id !== "block");
@@ -2018,7 +2084,7 @@ function drawParse() {
   const two = parsed.subs.filter(x => x.pins.length === 2);
   let h = `<fieldset class="fs"><legend>Subcircuit</legend>`;
   if (parsed.subs.length > 1) h += srow("Subcircuit", "u.sub", parsed.cur, parsed.subs.map((x, i) => [i, `${x.name} (${x.pins.length} pins)`])).replace('data-k="u.sub"', 'data-k="u.sub" id="upSub"');
-  h += row("Part name", "u.name", s.name) + srow("Symbol", "u.kind", kind, [["opamp", "Op-amp triangle"], ["fda", "Fully differential amp"], ["bead", "Two-terminal (ferrite bead / passive model)"], ["block", "Rectangular block"]]) + row("Manufacturer", "u.maker", /murata/i.test(parsed.raw) ? "Murata" : "") + row("Description", "u.desc", "", "e.g. IC OPAMP VFB 1 CIRCUIT · 1 GHz low noise");
+  h += row("Part name", "u.name", s.name) + srow("Symbol", "u.kind", kind, [["opamp", "Op-amp triangle"], ["fda", "Fully differential amp"], ["cap", "Capacitor (manufacturer model)"], ["ind", "Inductor (manufacturer model)"], ["bead", "Two-terminal (ferrite bead / passive model)"], ["block", "Rectangular block"]]) + row("Manufacturer", "u.maker", /murata/i.test(parsed.raw) ? "Murata" : "") + row("Description", "u.desc", "", "e.g. IC OPAMP VFB 1 CIRCUIT · 1 GHz low noise");
   if (two.length > 1) h += `<label class="note" style="display:flex;gap:8px;align-items:center;margin:6px 0"><input type="checkbox" data-k="u.all" checked> Add all ${two.length} two-terminal subcircuits in this file as separate parts (e.g. a Murata ferrite bead library). Each part's Z@100MHz is read from its header.</label>`;
   h += `<div class="note">Pin order: <b>${esc(s.pins.join(" "))}</b> — check the names and roles.</div><div class="pinmap">`;
   s.pins.forEach((p, i) => { h += `<div>pin ${i + 1} · <b>${esc(p)}</b><input data-pn="${i}" value="${esc(names[i])}"><select data-pr="${i}">${ROLE_OPTS.map(([v, t]) => `<option value="${v}"${roles[i] === v ? " selected" : ""}>${t}</option>`).join("")}</select></div>`; });
@@ -2062,7 +2128,7 @@ function fileMenu(anchor) {
   openMenu(anchor, [
     { label: "New empty schematic", act: () => useDoc(emptyDoc()) }, { label: "Example: LMH6629 gain-of-10 amplifier", act: () => useDoc(demoDoc()) }, { sep: 1 },
     { label: "Open (JSON file)…", act: openFile }, { label: "Save project as… (JSON)", sub: "Ctrl S", act: exportDlg }, { label: "Export PDF (schematic + graphs)", sub: "Ctrl P", act: exportPDF }, { label: "Import (paste)…", act: importDlg }, { sep: 1 },
-    { label: "Upload a model file…", act: () => uploadDialog("") }, { label: "Show netlist", act: showNetlist }, { label: "Simulation log", act: showLog }, { sep: 1 },
+    { label: "Parts library pack…", act: packDialog }, { label: "Upload a model file…", act: () => uploadDialog("") }, { label: "Show netlist", act: showNetlist }, { label: "Simulation log", act: showLog }, { sep: 1 },
     { label: "About TunaSimLab…", act: showAbout }
   ]);
 }
@@ -3325,13 +3391,18 @@ async function loadData(id, file, gz) {
 }
 async function boot() {
   applyTheme(); setRunBtn();
-  try { LIB = await loadData(document.getElementById("lib-gz") ? "lib-gz" : "lib-json", "./library.json", !!document.getElementById("lib-gz")); } catch (e) { LIB = []; console.warn("library.json", e); }
+  // a library pack in this browser wins (it can be newer); else the library built into this copy; else generic parts only
+  const pk = await kvGet("pack");
+  if (pk && pk.lib) { libSrc = "pack"; packInfo = pk.info || null; LIB = pk.lib; MODELS = pk.mod; modelsP = Promise.resolve(pk.mod); }
+  else { try { LIB = await loadData(document.getElementById("lib-gz") ? "lib-gz" : "lib-json", "./library.json", !!document.getElementById("lib-gz")); libSrc = "bundled"; } catch (e) { LIB = []; libSrc = "none"; } }
   reindexLib();
   doc = loadDoc();
   setTool("select"); renderWork(); updUndo();
-  await loadData("dev-gz", "./devices.json", true).then(d => { DEV = new Map(d.map(e => [e.n.toLowerCase(), e])); netCache = null; render(); }).catch(e => console.warn("devices.json", e));
+  if (libSrc === "pack") { DEV = addGen(new Map(pk.dev.map(e => [e.n.toLowerCase(), e]))); netCache = null; render(); }
+  else if (libSrc === "bundled") await loadData("dev-gz", "./devices.json", true).then(d => { DEV = addGen(new Map(d.map(e => [e.n.toLowerCase(), e]))); netCache = null; render(); }).catch(e => console.warn("devices.json", e));
   startWorker();
-  setTimeout(() => ensureModels().catch(e => console.warn("models.json", e)), 1500);
+  if (libSrc === "bundled") setTimeout(() => ensureModels().catch(e => console.warn("models.json", e)), 1500);
+  if (libSrc === "none") { DEV = addGen(new Map()); render(); MODELS = {}; modelsP = Promise.resolve(MODELS); setTimeout(() => toast("Manufacturer parts are not loaded. File → Parts library pack… to load yours."), 1200); }
   window.addEventListener("resize", () => { if (isShown("sch")) render(); });
 }
 boot();

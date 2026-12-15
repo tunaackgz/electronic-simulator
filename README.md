@@ -19,7 +19,8 @@ Designed by TunaBoy.
   large signal (P1dB, harmonics, AM-PM; output in dBm and/or volts)
 - Parameter sweep and Monte Carlo
 - Graphs in tabs or split windows, markers, box zoom, freeze/compare traces, PDF report
-- Part library with vendor SPICE models (op-amps, transistors, Murata ferrite beads, …)
+- Generic parts built in; manufacturers' SPICE models (op-amps, transistors, RF capacitors and inductors, ferrite beads…)
+  load from your own **parts library pack** (File → Parts library pack…)
 
 ## Files
 
@@ -28,8 +29,7 @@ Designed by TunaBoy.
 | `index.html` | page and styles |
 | `app.js` | application |
 | `engine.js`, `spice.wasm`, `sim-worker.js` | ngspice WebAssembly engine |
-| `library.json`, `models.json`, `devices.json` | part library and SPICE models |
-| `TunaSimLab.html` | single-file offline build |
+| `TunaSimLab.html` | single-file offline build (without manufacturer models) |
 
 ## License
 
@@ -39,5 +39,6 @@ You are welcome to **use** this simulator for free, for personal or professional
 You may **not** modify it, copy or re-host its code, redistribute it, or present it as your own work
 without written permission. See [LICENSE](LICENSE) for the full terms.
 
-The ngspice engine is distributed under its own (BSD-style) licence, and manufacturer SPICE models remain
-the property of their manufacturers. Simulation results are provided without warranty.
+The ngspice engine is distributed under its own (BSD-style) licence. Manufacturer SPICE models are **not** part of this
+repository: their licences allow using them in a simulator but not redistributing them. Load your own copies through
+a parts library pack. Simulation results are provided without warranty.

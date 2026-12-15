@@ -231,6 +231,8 @@ const PDEF = {
   gnd: { name: "Ground", pre: "", pins: () => [{ x: 0, y: 0, name: "0" }], box: [-11, -2, 11, 17], def: {}, body: () => `<path class="body" d="M0 0V8M-10 8H10M-6 12H6M-2 16H2"/>` },
   label: { name: "Net label", pre: "", pins: () => [{ x: 0, y: 0, name: "n" }], box: [-10, -20, 10, 0], def: { name: "net" } },
   vprobe: { name: "Voltage probe", pre: "P", pins: () => [{ x: 0, y: 0, name: "p" }], box: [-10, -20, 10, 0], def: {} },
+  dprobe: { name: "Differential probe", pre: "PD", pins: () => TWO("+", "−"), box: [-30, -12, 30, 12], def: {},
+    body: () => `<path class="body" d="M-30 0H-11M11 0H30"/><circle class="body" r="11"/><path class="body" d="M-5-5L0 5L5-5M-24-9h6M-21-12v6M18-9h6" style="stroke-width:1.5"/>`, val: () => "" },
   iprobe: { name: "Current probe", pre: "A", pins: () => TWO("+", "−"), box: [-30, -12, 30, 12], def: {},
     body: () => `<path class="body" d="M-30 0H-11M11 0H30"/><circle class="body" r="11"/><path class="body" d="M-6 0H6M2-4l4 4-4 4"/>`, val: () => "", line: (p, n) => `VIPRB_${spName(p, "A")} ${n[0]} ${n[1]} DC 0` },
   opamp: { name: "Ideal op-amp", pre: "U", pins: () => [{ x: -40, y: -10, name: "-IN" }, { x: -40, y: 10, name: "+IN" }, { x: 40, y: 0, name: "OUT" }], box: [-40, -30, 40, 30], def: { a0: "100k", gbw: "100M" },
@@ -243,11 +245,30 @@ const PDEF = {
   lib: { name: "Library part", pre: "U", pins: p => libPins(libGet(p.lib)), box: null, def: {}, val: p => p.lib,
     line: (p, n, ctx) => { const e = libGet(p.lib); if (!e) throw new Error(`${p.ref}: “${p.lib}” is not in the library`); if (!ctx.models.has(e.name)) { const t = modelText(e); if (!t) throw new Error(`${p.ref}: the model of ${e.name} is still loading — run again in a moment.`); ctx.models.set(e.name, fixPoly(t)); } return `${xName(p)} ${n.join(" ")} ${e.subckt}`; } }
 };
-const NOEL = new Set(["gnd", "label", "vprobe", "note"]);
+const NOEL = new Set(["gnd", "label", "vprobe", "dprobe", "note"]);
 // series source resistance: V between an internal node and n−, R from n+ to the internal node
 function withRs(p, n, mk) { if (!(E(p.v.rs) > 0)) return mk(n[0], n[1]); const int = spName(p, "V") + "_RS"; return `${mk(int, n[1])}\nR${int} ${n[0]} ${int} ${N(p.v.rs)}`; }
 const SRC = p => p.t === "VDC" || p.t === "VAC" || p.t === "I";
-const isProbe = p => p.t === "vprobe" || p.t === "iprobe";
+const isProbe = p => p.t === "vprobe" || p.t === "iprobe" || p.t === "dprobe";
+const isVProbe = p => p && (p.t === "vprobe" || p.t === "dprobe");
+// the result column a probe reads: v(n) for a voltage probe, vd(a,b) = v(a) − v(b) for a differential probe, a current otherwise
+function probeV(p, nt = nets()) {
+  const nn = i => nt.nameOf(nt.rootOfPin(p.id, i)).toLowerCase();
+  if (p.t === "vprobe") return `v(${nn(0)})`;
+  if (p.t === "dprobe") { const a = nn(0), b = nn(1); return b === "0" ? `v(${a})` : `vd(${a},${b})`; }
+  return `i(viprb_${spName(p, "A").toLowerCase()})`;
+}
+// SPICE output expression for .noise: v(a) or v(a,b)
+const probeSpice = p => { const v = probeV(p); const m = /^vd\(([^,]+),([^)]+)\)$/.exec(v); return m ? (m[1] === "0" ? null : `v(${m[1]},${m[2]})`) : v; };
+function diffCol(get, name) {
+  const m = /^vd\(([^,]+),([^)]+)\)$/.exec(name); if (!m) return null;
+  const A = m[1] === "0" ? null : get(`v(${m[1]})`), B = m[2] === "0" ? null : get(`v(${m[2]})`);
+  if ((m[1] !== "0" && !A) || (m[2] !== "0" && !B)) return null;
+  const r = A || B, n = r.re.length, re = new Float64Array(n), cx = (A && A.im) || (B && B.im), im = cx ? new Float64Array(n) : null;
+  for (let i = 0; i < n; i++) { re[i] = (A ? A.re[i] : 0) - (B ? B.re[i] : 0); if (im) im[i] = (A && A.im ? A.im[i] : 0) - (B && B.im ? B.im[i] : 0); }
+  return { name, re, im };
+}
+const probeVal = (vals, v) => { const m = /^vd\(([^,]+),([^)]+)\)$/.exec(v); if (!m) return vals.get(v) ?? (v === "v(0)" ? 0 : undefined); const a = m[1] === "0" ? 0 : vals.get(`v(${m[1]})`), b = m[2] === "0" ? 0 : vals.get(`v(${m[2]})`); return a === undefined || b === undefined ? undefined : a - b; };
 function partBox(p) {
   if (p.t === "lib") { const e = libGet(p.lib); if (!e) return [-30, -30, 30, 30]; if (e.kind === "bjt" || e.kind === "fet") return [-30, -30, 20, 30]; if (e.kind === "bead") return [-30, -8, 30, 8]; if (e.kind === "opamp" || e.kind === "fda" || e.kind === "comp" || e.kind === "amp") return [-40, -30, 40, 30]; const b = blockBox(e); return [-40, b[1], 40, b[3]]; }
   return PDEF[p.t].box;
@@ -348,7 +369,7 @@ function lsHarm(t, y, f, nM, ppp) {
   return out;
 }
 function newGraph(ana, name) {
-  const srcs = doc ? doc.parts.filter(SRC) : [], vps = doc ? doc.parts.filter(p => p.t === "vprobe") : [];
+  const srcs = doc ? doc.parts.filter(SRC) : [], vps = doc ? doc.parts.filter(isVProbe) : [];
   const n = doc ? doc.graphs.filter(g => g.ana === ana).length + 1 : 1;
   return {
     id: nid(), ana, name: name || `${ana === "ls" ? "Large signal" : ANA[ana].replace(" analysis", "")} ${n}`,
@@ -435,14 +456,100 @@ function probeGeo(p) {
   const ex = Math.max(rx, Math.min(p.x, rx + w)), ey = Math.max(ry, Math.min(p.y, ry + h));   // leader ends on the nearest edge point
   return { ex, ey, rx, ry, w, h };
 }
+// DC power port: a net label (same name = same net) that also feeds its net from an ideal DC source to ground
+const isPwr = p => p && p.t === "label" && !!p.v.pwr;
+const pwrAuto = dc => { const v = E(dc); return isFinite(v) ? `${v < 0 ? "-" : "+"}${gnum(Math.abs(v))}V` : String(dc || "VCC").toUpperCase(); };
+const pwrText = p => p.v.name === pwrAuto(p.v.dc) ? p.v.name : `${p.v.name} = ${p.v.dc}${isFinite(E(p.v.dc)) ? " V" : ""}`;
 function labelGeo(p) {
+  if (isPwr(p)) {
+    const w = labelW(pwrText(p)) - 6, h = 14, r = p.rot & 3, x0 = p.x, y0 = p.y;
+    if (r === 0) return { x: x0 - w / 2, y: y0 - 13 - h, w, h, stem: `M${x0} ${y0}v-10`, bar: `M${x0 - 9} ${y0 - 10}h18` };
+    if (r === 2) return { x: x0 - w / 2, y: y0 + 13, w, h, stem: `M${x0} ${y0}v10`, bar: `M${x0 - 9} ${y0 + 10}h18` };
+    if (r === 1) return { x: x0 + 13, y: y0 - h / 2, w, h, stem: `M${x0} ${y0}h10`, bar: `M${x0 + 10} ${y0 - 9}v18` };
+    return { x: x0 - 13 - w, y: y0 - h / 2, w, h, stem: `M${x0} ${y0}h-10`, bar: `M${x0 - 10} ${y0 - 9}v18` };
+  }
   const w = labelW(p.v.name), h = 14, r = p.rot & 3;
   const x = r === 1 ? p.x + 6 : r === 3 ? p.x - 6 - w : p.x - w / 2, y = r === 0 ? p.y - 6 - h : r === 2 ? p.y + 6 : p.y - h / 2;
   const sx = r === 1 ? 6 : r === 3 ? -6 : 0, sy = r === 0 ? -6 : r === 2 ? 6 : 0;
   return { x, y, w, h, stem: `M${p.x} ${p.y}l${sx} ${sy}` };
 }
+
+// ================================================================ equations (AWR style)
+// An equation block holds lines "name = expression". Any part value can then be a name or an expression of names
+// (cap, 2*cap, {rf/9}); the netlist gets the numbers. Variables can be swept like part values.
+const EQFN = { sqrt: Math.sqrt, abs: Math.abs, exp: Math.exp, ln: Math.log, log: Math.log10, log10: Math.log10, sin: Math.sin, cos: Math.cos, tan: Math.tan, atan: Math.atan, min: Math.min, max: Math.max, pow: Math.pow, db: x => 20 * Math.log10(x) };
+const EQK = { pi: Math.PI };
+function eqEval(src, vars) {
+  const s = String(src).trim().replace(/^\{([\s\S]*)\}$/, "$1"); let i = 0;
+  const ws = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  const peek = () => { ws(); return s[i]; };
+  const fail = m => { throw new Error(m); };
+  function atom() {
+    const c = peek();
+    if (c === "(") { i++; const v = expr(); if (peek() !== ")") fail("missing )"); i++; return v; }
+    let m = /^(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?(?:meg|mil|[TGMKkmunpfµ])?/i.exec(s.slice(i));
+    if (m) { i += m[0].length; const unit = /^[A-Za-zΩ]*/.exec(s.slice(i))[0]; i += unit.length; const v = parseEng(normVal(m[0])); if (!isFinite(v)) fail(`bad number ${m[0]}`); return v; }
+    m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(i));
+    if (m) { i += m[0].length; const id = m[0].toLowerCase();
+      if (peek() === "(") { const f = EQFN[id]; if (!f) fail(`unknown function ${m[0]}`); i++; const args = []; if (peek() !== ")") { args.push(expr()); while (peek() === ",") { i++; args.push(expr()); } } if (peek() !== ")") fail("missing )"); i++; return f(...args); }
+      if (vars.has(id)) return vars.get(id); if (id in EQK) return EQK[id]; fail(`unknown name ${m[0]}`); }
+    fail(c === undefined ? "incomplete expression" : `unexpected “${c}”`);
+  }
+  function unary() { const c = peek(); if (c === "-") { i++; return -unary(); } if (c === "+") { i++; return unary(); } const b = atom(); if (peek() === "^") { i++; return b ** unary(); } return b; }
+  function term() { let v = unary(); for (;;) { const c = peek(); if (c === "*") { i++; v *= unary(); } else if (c === "/") { i++; v /= unary(); } else return v; } }
+  function expr() { let v = term(); for (;;) { const c = peek(); if (c === "+") { i++; v += term(); } else if (c === "-") { i++; v -= term(); } else return v; } }
+  if (!s) fail("empty"); const v = expr(); ws(); if (i < s.length) fail(`unexpected “${s[i]}”`); return v;
+}
+const isEqn = p => p && p.t === "note" && !!p.v.eqn;
+const eqLine = l => { const t = String(l).replace(/(\/\/|!).*$/, "").trim(); if (!t) return null; const m = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$/.exec(t); return m ? { raw: m[1], name: m[1].toLowerCase(), expr: m[2].trim() } : { bad: t }; };
+function eqTable(parts = doc.parts) {
+  const defs = [], errs = [];
+  parts.filter(isEqn).forEach(p => String(p.v.text || "").split("\n").forEach(l => { const d = eqLine(l); if (!d) return; if (d.bad) { errs.push(`“${d.bad}” — write name = value`); return; } const ov = p.v["eq:" + d.name]; if (ov !== undefined) d.expr = String(ov); defs.push(d); }));
+  const vars = new Map(), seen = new Set(); defs.forEach(d => { if (seen.has(d.name)) errs.push(`${d.raw} is defined twice`); seen.add(d.name); });
+  let left = defs.slice();
+  while (left.length) { const next = []; left.forEach(d => { try { const v = eqEval(d.expr, vars); if (!isFinite(v)) throw new Error("not a finite number"); vars.set(d.name, v); d.v = v; d.err = null; } catch (e) { d.err = e.message; next.push(d); } }); if (next.length === left.length) break; left = next; }
+  left.forEach(d => errs.push(`${d.raw} = ${d.expr}: ${d.err}`));
+  return { vars, defs, errs };
+}
+let eqC = { rev: -2 };
+const eqNow = () => { if (eqC.rev !== circuitRev || eqC.doc !== doc) eqC = { rev: circuitRev, doc, t: eqTable() }; return eqC.t; };
+const EQSKIP = new Set(["model", "sig", "name", "text", "lib", "pts", "rep", "eqn", "pwr", "color", "fill", "frame", "bold", "italic", "size", "num", "ox", "oy"]);
+const plainNum = t => /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[A-Za-zΩµ]*$/.test(t);
+function eqValue(str, vars) {
+  const t = String(str ?? "").trim(); if (!t || plainNum(t) || !/[A-Za-z_]/.test(t)) return null;
+  const ids = (t.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []).map(x => x.toLowerCase()); if (!ids.some(id => vars.has(id))) return null;
+  try { const v = eqEval(t, vars); return isFinite(v) ? v : null; } catch { return null; }
+}
+function eqSubst(parts, vars) {
+  if (!vars.size) return parts;
+  return parts.map(p => { if (p.t === "note" || !p.v) return p; let nv = null;
+    for (const [k, val] of Object.entries(p.v)) { if (EQSKIP.has(k) || typeof val !== "string") continue; const r = eqValue(val, vars); if (r !== null) (nv ||= { ...p.v })[k] = String(gnum(r)); }
+    return nv ? { ...p, v: nv } : p; });
+}
+// values that look like a variable but have no equation behind them
+function eqMissing(parts, vars) {
+  const out = [];
+  parts.forEach(p => { if (p.off || !p.v) return; const keys = ["R", "C", "L"].includes(p.t) ? ["value"] : p.t === "VDC" || p.t === "I" || isPwr(p) ? ["dc"] : [];
+    keys.forEach(k => { const t = String(p.v[k] ?? "").trim(); if (t && !plainNum(t) && /^[{(]?[A-Za-z_]/.test(t)) { const ids = (t.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []).filter(x => !(x.toLowerCase() in EQFN) && !(x.toLowerCase() in EQK) && !vars.has(x.toLowerCase())); if (ids.length) out.push(`${p.ref || p.v.name}: “${t}” — no equation defines ${ids[0]}. Add an equation block (toolbar) with ${ids[0]} = …`); } }); });
+  return out;
+}
+const eqShow = p => { const t = eqNow(); return t.vars.size ? eqSubst([p], t.vars)[0] : p; };
+function eqnDialog(n) {
+  const help = `<div class="note">One variable per line: <code>name = value</code> or an expression — <code>cap = 10n</code>, <code>rf = 249</code>, <code>rg = rf/9</code>, <code>f0 = 1/(2*pi*sqrt(lval*cap))</code>. Then type the name as a part's value (C = <code>cap</code>, or <code>2*cap</code>). Suffixes T G M(eg) k m u n p f; functions sqrt abs exp ln log10 sin cos min max db. <code>//</code> starts a comment. Variables can be swept in an analysis's Parameter sweep.</div>`;
+  openDlg({ title: "Equations", body: `<textarea class="code" id="eqT" spellcheck="false" style="min-height:150px;font-size:13px">${esc(n.v.text ?? "")}</textarea><div id="eqP" class="note" style="margin-top:6px"></div>${help}`,
+    buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([n.id]); segSel = null; delSel(); } }, { label: "Cancel" },
+      { label: "OK", cls: "pri", act: () => { snap(); n.v = { ...n.v, text: $("#eqT", dlg).value }; Object.keys(n.v).forEach(k => { if (k.startsWith("eq:")) delete n.v[k]; }); changed(); doc.graphs.forEach(g => isShown(g.id) && drawGraph(g.id)); } }] });
+  const prev = () => { const t = eqTable([...doc.parts.filter(p => isEqn(p) && p.id !== n.id), { ...n, v: { ...n.v, text: $("#eqT", dlg).value } }]);
+    $("#eqP", dlg).innerHTML = t.defs.map(d => `<b>${esc(d.raw)}</b> = ${d.err ? `<span style="color:var(--bad)">${esc(d.err)}</span>` : esc(fmtEng(d.v, "", 5))}`).join(" · ") + (t.errs.filter(e => !/: /.test(e) || !t.defs.some(d => e.startsWith(d.raw + " ="))).map(e => `<div style="color:var(--bad)">${esc(e)}</div>`).join("")); };
+  $("#eqT", dlg).addEventListener("input", prev); prev(); setTimeout(() => $("#eqT", dlg)?.focus(), 40);
+}
+function noteLines(p) {
+  const lines = String(p.v.text ?? "").split("\n"); if (!isEqn(p)) return lines;
+  const t = eqNow(), byName = new Map(t.defs.map(d => [d.name, d]));
+  return ["Equations", ...lines.map(l => { const d = eqLine(l); if (!d || d.bad) return l; const e = byName.get(d.name); if (!e) return l; if (e.err) return `${l}   ⚠ ${e.err}`; return plainNum(e.expr) ? l : `${l}   → ${fmtEng(e.v, "", 4)}`; })];
+}
 function noteGeo(p) {
-  const size = +p.v.size || 12, lines = String(p.v.text ?? "").split("\n"), lh = size * 1.3, wt = p.v.bold ? 600 : 400;
+  const size = +p.v.size || 12, lines = noteLines(p), lh = size * 1.3, wt = p.v.bold ? 600 : 400;
   const w = Math.max(20, ...lines.map(l => twidth(l, size, wt))) + 12, h = lines.length * lh + 8;
   return { x: p.x, y: p.y, w, h, lines, size, lh, wt };
 }
@@ -506,13 +613,14 @@ function anaLine(g) {
     case "dc": { const p = srcPart(s.src); return `.dc ${p ? srcElem(p) : s.src} ${N(s.start)} ${N(s.stop)} ${N(s.step)}`; }
     case "tran": return `.tran ${(E(s.tstop) / 2000).toExponential(3)} ${N(s.tstop)}${s.tmax ? " 0 " + N(s.tmax) : ""}`;
     case "ac": return `.ac dec ${parseInt(s.ppd) || 50} ${N(s.fstart)} ${N(s.fstop)}`;
-    case "noise": { const p = srcPart(s.src), pr = doc.parts.find(q => q.id === s.out); const net = pr ? nets().nameOf(nets().rootOfPin(pr.id, 0)) : "0"; return `${isFinite(E(s.temp)) && String(s.temp ?? "").trim() !== "" ? `.options temp=${gnum(E(s.temp))}\n` : ""}.noise v(${net}) ${p ? srcElem(p) : s.src} dec ${parseInt(s.ppd) || 20} ${N(s.fstart)} ${N(s.fstop)}`; }
+    case "noise": { const p = srcPart(s.src), pr = doc.parts.find(q => q.id === s.out); const ov = pr && isVProbe(pr) ? probeSpice(pr) || "v(0)" : "v(0)"; return `${isFinite(E(s.temp)) && String(s.temp ?? "").trim() !== "" ? `.options temp=${gnum(E(s.temp))}\n` : ""}.noise ${ov} ${p ? srcElem(p) : s.src} dec ${parseInt(s.ppd) || 20} ${N(s.fstart)} ${N(s.fstop)}`; }
   }
 }
 function buildNetlist(g, mod) {
   const saved = doc.parts;
-  if (mod && Object.keys(mod).length) doc.parts = saved.map(p => mod[p.id] ? { ...p, v: { ...p.v, ...mod[p.id] } } : p);
-  try { return buildNetlist0(g); } finally { doc.parts = saved; }
+  let ps = mod && Object.keys(mod).length ? saved.map(p => mod[p.id] ? { ...p, v: { ...p.v, ...mod[p.id] } } : p) : saved;
+  const eq = eqTable(ps); ps = eqSubst(ps, eq.vars); doc.parts = ps;
+  try { const r = buildNetlist0(g); r.errs.unshift(...eq.errs.map(e => `Equations: ${e}`), ...eqMissing(ps, eq.vars)); return r; } finally { doc.parts = saved; }
 }
 // nodes that have no DC path to ground: ngspice cannot solve those (singular matrix / endless gmin stepping)
 function dcFloating(lines) {
@@ -542,10 +650,20 @@ function buildNetlist0(g) {
   [g.set && g.set.src].filter(Boolean).forEach(r => { const p = srcPart(r); if (p && p.off && (g.ana === "noise" || g.ana === "dc")) errs.push(`${p.ref} is disabled — enable it (right-click → Enable) or choose another source.`); });
   if (!nt.hasGnd && parts.length && !parts.some(p => p.t === "port")) errs.push(doc.parts.some(p => p.t === "gnd" && p.off) ? "No ground in the circuit: the ground symbol is disabled." : "No ground in the circuit. Add a ground symbol from the toolbar.");
   parts.forEach(p => { try { lines.push(PDEF[p.t].line(p, nt.partNodes[p.id], ctx)); } catch (e) { errs.push(e.message); } });
+  { const pw = new Map();   // power ports: one ideal DC source per supply net
+    doc.parts.filter(p => isPwr(p) && !p.off).forEach(p => {
+      const node = nt.nameOf(nt.rootOfPin(p.id, 0)), v = E(p.v.dc);
+      if (!isFinite(v)) { errs.push(`Power port ${p.v.name}: DC voltage “${p.v.dc}” is not a number.`); return; }
+      if (node === "0") { errs.push(`Power port ${p.v.name} is connected to ground.`); return; }
+      if (pw.has(node)) { if (Math.abs(pw.get(node).v - v) > 1e-12 * Math.max(1, Math.abs(v))) errs.push(`Power ports on one net disagree: ${pw.get(node).name} = ${gnum(pw.get(node).v)} V, ${p.v.name} = ${gnum(v)} V.`); return; }
+      pw.set(node, { v, name: p.v.name });
+    });
+    if (pw.size) lines.push("* power ports");
+    pw.forEach((o, node) => lines.push(`VPWR_${node.replace(/[^A-Za-z0-9_]/g, "_")} ${node} 0 DC ${gnum(o.v)}`)); }
   const refs = new Set();
   parts.forEach(p => { const r = (p.t === "lib" ? xName(p) : p.t === "opamp" ? "X" + spName(p, "U") : p.t === "iprobe" ? "VIPRB_" + spName(p, "A") : p.t === "port" ? "PORT" + (parseInt(p.v.num) || 1) : spName(p, PDEF[p.t].pre)).toUpperCase(); if (refs.has(r)) errs.push(p.t === "port" ? `Two ports with number ${p.v.num}` : `Duplicate name: ${p.ref}`); refs.add(r); });
   const pn = new Set(); doc.parts.filter(isProbe).forEach(p => { if (pn.has(p.ref)) errs.push(`Two probes share the name ${p.ref}`); pn.add(p.ref); });
-  if (g.ana === "noise") { if (!srcPart(g.set.src)) errs.push("Noise analysis: choose an input source."); if (!doc.parts.some(q => q.id === g.set.out && q.t === "vprobe")) errs.push("Noise analysis: choose an output probe."); }
+  if (g.ana === "noise") { if (!srcPart(g.set.src)) errs.push("Noise analysis: choose an input source."); if (!doc.parts.some(q => q.id === g.set.out && isVProbe(q))) errs.push("Noise analysis: choose an output probe."); }
   if (g.ana === "dc" && !srcPart(g.set.src)) errs.push(`DC sweep source “${g.set.src}” is not in the schematic.`);
   const warns = [...nt.warn];
   nt.pinCount.forEach((n, r) => { if (n === 1 && nt.nameOf(r) !== "0") warns.push(`Net ${nt.nameOf(r)} has a single connection (floating pin?)`); });
@@ -584,10 +702,10 @@ function p1OutTxt(p1, show) {
 function traceMap(g) {
   const nt = nets(), map = [], warn = [];
   if (g.ana === "ls") {
-    const s = g.set, out = doc.parts.find(q => q.id === s.out && q.t === "vprobe"), inp = doc.parts.find(q => q.id === s.inp && q.t === "vprobe"), rs = lsRs(g), rl = E(s.rl);
+    const s = g.set, out = doc.parts.find(q => q.id === s.out && isVProbe(q)), inp = doc.parts.find(q => q.id === s.inp && isVProbe(q)), rs = lsRs(g), rl = E(s.rl);
     if (!out) return { map, warn: ["choose an output probe in the settings."], refV: null };
-    const nn = p => nt.nameOf(nt.rootOfPin(p.id, 0)).toLowerCase(), on = nn(out);
-    if (on === "0") return { map, warn: [`${out.ref} sits on ground.`], refV: null };
+    const on = probeV(out, nt);
+    if (on === "v(0)") return { map, warn: [`${out.ref} sits on ground.`], refV: null };
     map.push({ pid: "gain", label: inp ? `gain ${out.ref}/${inp.ref}` : rs > 0 && rl > 0 ? "transducer gain (Pout − Pavs)" : `gain ${out.ref}/source`, v: "ls:gain", u: "dB" });
     const show = lsShow(g);
     if (((s.oshow === "dbm" || s.oshow === "both") && !(rl > 0))) warn.push("output in dBm needs a load resistance: give one in the settings (showing volts).");
@@ -595,7 +713,7 @@ function traceMap(g) {
     if (show === "vpk" || show === "both") map.push({ pid: "vout", label: `${out.ref} fundamental (peak)`, v: "ls:vout", u: "V" });
     if (show === "vrms") map.push({ pid: "vrms", label: `${out.ref} fundamental (rms)`, v: "ls:vrms", u: "V" });
     map.push({ pid: "h2", label: "H2 (2nd harmonic)", v: "ls:h2", u: "dBc" }, { pid: "h3", label: "H3 (3rd harmonic)", v: "ls:h3", u: "dBc" }, { pid: "ph", label: `phase ${out.ref}${inp ? "/" + inp.ref : ""} (AM-PM)`, v: "ls:ph", u: "°" });
-    return { map, warn, refV: null, ls: { out: `v(${on})`, inp: inp ? `v(${nn(inp)})` : null, rs, rl, show } };
+    return { map, warn, refV: null, ls: { out: on, inp: inp ? probeV(inp, nt) : null, rs, rl, show } };
   }
   if (g.ana === "noise") {
     const pr = doc.parts.find(q => q.id === g.set.out);
@@ -609,17 +727,19 @@ function traceMap(g) {
   g.probes.forEach(id => {
     const p = doc.parts.find(q => q.id === id); if (!p) return;
     if (p.t === "vprobe") { const n = nt.nameOf(nt.rootOfPin(p.id, 0)); if (n === "0") { warn.push(`${p.ref} sits on ground (0 V).`); return; } map.push({ pid: id, label: p.ref, v: `v(${n.toLowerCase()})`, u: "V" }); }
+    else if (p.t === "dprobe") { const v = probeV(p, nt); if (v === "v(0)" || nt.rootOfPin(p.id, 0) === nt.rootOfPin(p.id, 1)) { warn.push(`${p.ref}: both tips are on the same net (0 V).`); return; } map.push({ pid: id, label: `${p.ref} (+ − −)`, v, u: "V" }); }
     else map.push({ pid: id, label: p.ref, v: `i(viprb_${spName(p, "A").toLowerCase()})`, u: "A" });
   });
   if (g.ana === "ac") { const ports = portList(); (g.sp || []).forEach(sp => { const m = /^S(\d)(\d)$/.exec(sp); if (!m) return; const pi = ports.find(p => +p.v.num === +m[1]), pj = ports.find(p => +p.v.num === +m[2]); if (!pi || !pj) { warn.push(`${sp}: port ${pi ? m[2] : m[1]} is not on the schematic.`); return; }
     const ni = nt.nameOf(nt.rootOfPin(pi.id, 0)).toLowerCase(); map.push({ pid: sp, label: sp, v: `s:${m[1]}:${m[2]}:${ni}:${E(pi.v.z) || 50}:${E(pj.v.z) || 50}`, u: "", drive: +m[2] }); }); }
-  const rp = doc.parts.find(q => q.id === g.ref && q.t === "vprobe");
-  return { map, warn, refV: g.ana === "ac" && rp ? `v(${nt.nameOf(nt.rootOfPin(rp.id, 0)).toLowerCase()})` : null, refLabel: rp ? rp.ref : "" };
+  const rp = doc.parts.find(q => q.id === g.ref && isVProbe(q));
+  return { map, warn, refV: g.ana === "ac" && rp ? probeV(rp, nt) : null, refLabel: rp ? rp.ref : "" };
 }
 
 // ================================================================ multi-run
 const TOLDEF = { R: 1, C: 5, L: 5 };
 const SWEEPK = { R: [["value", "Resistance"]], C: [["value", "Capacitance"]], L: [["value", "Inductance"]], VDC: [["dc", "DC voltage"]], VAC: [["amp", "Amplitude"], ["acm", "AC amplitude (type None)"], ["freq", "Frequency"], ["off", "DC offset"]], I: [["dc", "DC current"]], opamp: [["gbw", "GBW"], ["a0", "DC gain"]], Q: [["model", "Model"]], M: [["model", "Model"]], D: [["model", "Model"]], J: [["model", "Model"]] };
+const sweepKeys = p => isEqn(p) ? eqTable([p]).defs.map(d => ["eq:" + d.name, d.raw]) : isPwr(p) ? [["dc", "DC voltage"]] : SWEEPK[p.t] || null;
 function parseVals(s) {
   const t = String(s || "").trim().split(/[\s,;]+/).filter(Boolean);
   if (!t.length) return [];
@@ -638,7 +758,7 @@ function variants(g) {
     const p = doc.parts.find(q => q.id === m.step.pid); if (!p) throw new Error(`${g.name}: choose a part to sweep.`);
     const vals = parseVals(m.step.vals); if (!vals.length) throw new Error(`${g.name}: enter sweep values.`);
     if (vals.length > 50) throw new Error("At most 50 steps.");
-    return vals.map(v => ({ label: `${p.ref}=${v}`, mod: { [p.id]: { [m.step.key]: v } } }));
+    return vals.map(v => ({ label: `${isEqn(p) ? m.step.key.slice(3) : isPwr(p) ? p.v.name : p.ref}=${v}`, mod: { [p.id]: { [m.step.key]: v } } }));
   }
   const n = Math.max(2, Math.min(200, parseInt(m.mc.n) || 20)), out = [{ label: "nominal", mod: {}, nominal: true }];
   const tp = doc.parts.filter(p => TOLDEF[p.t] !== undefined);
@@ -757,7 +877,7 @@ function twidth(str, px, wt = 400) { MCX.font = `${wt} ${px}px "IBM Plex Sans", 
 // designator (ref) and value / part number texts; each can be dragged (offsets in p.to)
 function textLayout(p) {
   const def = PDEF[p.t]; if (!def || !def.val) return [];
-  const val = String(def.val(p) ?? ""), ref = String(p.ref || ""), b = wbox(p), out = [];
+  let val = String(def.val(p) ?? ""); if (/NaN/.test(val)) val = String(def.val(eqShow(p)) ?? ""); const ref = String(p.ref || ""), b = wbox(p), out = [];
   const R = (x, y, a) => ({ k: "ref", s: ref, x, y, a, px: 10.5, wt: 400, cls: "ref" }), V = (x, y, a) => ({ k: "val", s: val, x, y, a, px: 11, wt: 500, cls: "val" });
   const lk = p.t === "lib" ? (libGet(p.lib) || {}).kind : "";
   if (lk === "fda") out.push(R(b[0] + 34, b[1] - 17, "end"), V(b[0] + 34, b[1] - 4, "end"));
@@ -795,9 +915,10 @@ function pinLabels(p) {
 function partSVG(p, cls = "", ex = false) {
   const s = !ex && sel.has(p.id) ? " sel" : "";
   const off = p.off ? " off" : "";
+  if (isPwr(p)) { const g = labelGeo(p); return `<g class="lbl pwr${s}${off} ${cls}"><path class="wire" d="${g.stem}"/><path class="pbar" d="${g.bar}"/><rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}"/><text x="${g.x + g.w / 2}" y="${g.y + 10.5}" text-anchor="middle">${esc(pwrText(p))}</text></g>`; }
   if (p.t === "label") { const g = labelGeo(p); return `<g class="lbl${s}${off} ${cls}"><path class="wire" d="${g.stem}"/><rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" rx="3"/><text x="${g.x + g.w / 2}" y="${g.y + 10.5}" text-anchor="middle">${esc(p.v.name)}</text></g>`; }
   if (p.t === "note") { const g = noteGeo(p), col = p.v.color || "var(--ink)";
-    return `<g class="note${s} ${cls}">${p.v.frame || p.v.fill ? `<rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" rx="4" style="fill:${p.v.fill || "none"};stroke:${p.v.frame ? col : "none"};stroke-width:1"/>` : `<rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" style="fill:transparent;stroke:none"/>`}${s ? `<rect x="${g.x - 2}" y="${g.y - 2}" width="${g.w + 4}" height="${g.h + 4}" rx="5" style="fill:none;stroke:var(--selc);stroke-dasharray:3 2"/>` : ""}<text style="fill:${col};font-size:${g.size}px;font-weight:${g.wt};${p.v.italic ? "font-style:italic;" : ""}">${g.lines.map((l, i) => `<tspan x="${g.x + 6}" y="${g.y + 4 + g.size + i * g.lh}">${esc(l) || " "}</tspan>`).join("")}</text></g>`; }
+    return `<g class="note${s} ${cls}">${p.v.frame || p.v.fill ? `<rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" rx="4" style="fill:${p.v.fill || "none"};stroke:${p.v.frame ? col : "none"};stroke-width:1"/>` : `<rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" style="fill:transparent;stroke:none"/>`}${s ? `<rect x="${g.x - 2}" y="${g.y - 2}" width="${g.w + 4}" height="${g.h + 4}" rx="5" style="fill:none;stroke:var(--selc);stroke-dasharray:3 2"/>` : ""}<text style="fill:${col};font-size:${g.size}px;font-weight:${g.wt};${p.v.italic ? "font-style:italic;" : ""}">${g.lines.map((l, i) => `<tspan x="${g.x + 6}" y="${g.y + 4 + g.size + i * g.lh}"${i === 0 && isEqn(p) ? ' style="font-weight:700;fill:var(--acc)"' : ""}>${esc(l) || " "}</tspan>`).join("")}</text></g>`; }
   if (p.t === "vprobe") { const g = probeGeo(p); return `<g class="vprb${s} ${cls}"><path d="M${p.x} ${p.y}L${g.ex} ${g.ey}"/><circle cx="${p.x}" cy="${p.y}" r="2.8"/><rect x="${g.rx}" y="${g.ry}" width="${g.w}" height="${g.h}" rx="3"/><text x="${g.rx + 6}" y="${g.ry + 11}">${esc(p.ref)}</text></g>`; }
   const t = p.t === "port" && (p.rot & 3) === 2 ? `translate(${p.x},${p.y}) scale(${p.mir ? 1 : -1},1)` : `translate(${p.x},${p.y}) rotate(${(p.rot & 3) * 90})${p.mir ? " scale(-1,1)" : ""}`;
   let out = `<g class="part${s}${off}${p.t === "iprobe" ? " iprb" : ""} ${cls}"><g transform="${t}">${partBody(p)}</g>`;
@@ -810,9 +931,26 @@ function partSVG(p, cls = "", ex = false) {
     out += `<text class="pn" x="${x}" y="${y}" dominant-baseline="central" text-anchor="${x > px ? "start" : "end"}">${esc(q.name)}</text>`; }); }
   return out + "</g>";
 }
+// wires that cross without connecting (interior of a horizontal segment over the interior of a vertical one) are
+// drawn with a small hop on the horizontal wire, as in Altium
+const HOP = 4;
+function vSegs() { const v = []; doc.wires.forEach(w => { for (let i = 1; i < w.pts.length; i++) { const a = w.pts[i - 1], b = w.pts[i]; if (a[0] === b[0] && a[1] !== b[1]) v.push([a[0], Math.min(a[1], b[1]), Math.max(a[1], b[1])]); } }); return v; }
+function wireD(w, vs) {
+  let d = `M${w.pts[0][0]},${w.pts[0][1]}`;
+  for (let i = 1; i < w.pts.length; i++) {
+    const a = w.pts[i - 1], b = w.pts[i];
+    if (a[1] === b[1] && a[0] !== b[0]) {
+      const y = a[1], sg = Math.sign(b[0] - a[0]), lo = Math.min(a[0], b[0]), hi = Math.max(a[0], b[0]);
+      const xs = [...new Set(vs.filter(([x, y0, y1]) => x > lo + HOP && x < hi - HOP && y > y0 && y < y1).map(v => v[0]))].sort((p, q) => sg * (p - q));
+      xs.forEach(x => { d += ` L${x - sg * HOP},${y} A${HOP},${HOP} 0 0 ${sg > 0 ? 1 : 0} ${x + sg * HOP},${y}`; });
+    }
+    d += ` L${b[0]},${b[1]}`;
+  }
+  return d;
+}
 function schMarkup(ex) {
   const nt = nets(); let h = "";
-  doc.wires.forEach(w => { h += `<polyline class="wire${!ex && sel.has(w.id) ? " sel" : ""}" points="${w.pts.map(p => p.join(",")).join(" ")}"/>`; });
+  const vs = vSegs(); doc.wires.forEach(w => { h += `<path class="wire${!ex && sel.has(w.id) ? " sel" : ""}" d="${wireD(w, vs)}"/>`; });
   doc.parts.filter(p => p.t !== "vprobe").forEach(p => h += partSVG(p, "", ex));
   nt.junc.forEach(([x, y]) => h += `<circle class="jd" cx="${x}" cy="${y}" r="3"/>`);
   const conn = connIndex();
@@ -914,12 +1052,14 @@ const HINTS = {
 };
 const GRAPH_HINT = "Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Double-click a marker: move to X / Y";
 const setHint = () => { const id = focusedId(), gp = id && id !== "sch" && gById(id); hintEl.textContent = gp ? (VS[id] && VS[id].placing ? hintEl.textContent : GRAPH_HINT) : HINTS[tool.startsWith("place") ? "place" : tool] || ""; };
+let lastPwr = "5";
 function setTool(t, opts = {}) {
   tool = t; draft = null; ghost = null; hot = null; if (t !== "paste") pasteG = null;
   if (t.startsWith("place:") || t === "paste" || t === "wire") { if (!isShown("sch")) showTab("sch"); }
   if (t.startsWith("place:")) {
     const [, ty, ln] = t.split(":");
-    ghost = ty === "lib" ? { ...mkPart("lib", 0, 0, { lib: ln }), id: "ghost" } : { ...mkPart(ty, 0, 0, opts.v ? { v: opts.v } : {}), id: "ghost" };
+    ghost = ty === "lib" ? { ...mkPart("lib", 0, 0, { lib: ln }), id: "ghost" } : ty === "pwr" ? { ...mkPart("label", 0, 0, { v: { name: pwrAuto(lastPwr), dc: lastPwr, pwr: "1" } }), id: "ghost" }
+      : ty === "eqn" ? { ...mkPart("note", 0, 0, { v: { ...PDEF.note.def, eqn: "1", text: "cap = 10n", size: "12" } }), id: "ghost" } : { ...mkPart(ty, 0, 0, opts.v ? { v: opts.v } : {}), id: "ghost" };
     if (lastMouse) { ghost.x = sn(lastMouse[0]); ghost.y = sn(lastMouse[1]); }
   }
   $$("[data-tool]").forEach(b => b.setAttribute("aria-pressed", b.dataset.tool === t ? "true" : "false"));
@@ -1044,7 +1184,7 @@ svg.addEventListener("pointerdown", e => {
     render(); return;
   }
   const np = nearPin(wx, wy, 5), hp = hitPart(wx, wy), hs = hp ? null : hitSeg(wx, wy);
-  if (hp && dbl(hp.id)) { lastDown = null; sel = new Set([hp.id]); render(); if (hp.t === "label") inlineEdit(hp, "name"); else if (hp.t === "note") noteDialog(hp, null); else propsDialog(hp); return; }
+  if (hp && dbl(hp.id)) { lastDown = null; sel = new Set([hp.id]); render(); if (hp.t === "label" && !isPwr(hp)) inlineEdit(hp, "name"); else if (hp.t === "note") noteDialog(hp, null); else propsDialog(hp); return; }
   if (np && np.part && !["vprobe", "note"].includes(np.part.t) && !(hp && hp.t === "label" && np.part === hp && !e.altKey && dist2(wx, wy, np) > 9)) { setTool("wire"); draft = { pts: [[np.x, np.y]], cur: [np.x, np.y], hv: true, auto: true, lastClick: { t: performance.now(), p: [np.x, np.y] } }; render(); return; }
   lastDown = { id: hp ? hp.id : hs ? hs.w.id + ":" + hs.k : null, t: now };
   if (hp) {
@@ -1063,6 +1203,20 @@ svg.addEventListener("pointerdown", e => {
   band = { x0: wx, y0: wy, x1: wx, y1: wy }; render();
 });
 const dist2 = (x, y, q) => (x - q.x) ** 2 + (y - q.y) ** 2;
+// Ctrl + arrow keys move the selection one grid step (Shift: five), keeping connections like a mouse drag.
+// Presses in quick succession count as one move, so one undo takes it all back.
+let nudge = null;
+function nudgeSel(ux, uy, big) {
+  if (!sel.size || drag || draft || ghost || tool === "paste") return false;
+  const ids = [...sel].sort().join(), now = Date.now(), step = G * (big ? 5 : 1);
+  const cont = nudge && nudge.ids === ids && now - nudge.t < 1200 && nudge.rev === circuitRev;
+  if (!cont) { startDrag(0, 0); nudge = { base: drag.base, cx: drag.cx, cy: drag.cy, dx: 0, dy: 0 }; drag = null; undoS.push(nudge.base); redoS = []; }
+  nudge.dx += ux * step; nudge.dy += uy * step;
+  applyDrag({ base: nudge.base, rot: 0, cx: nudge.cx, cy: nudge.cy, dx: nudge.dx, dy: nudge.dy, brk: false });
+  segSel = null; changed();
+  nudge.ids = [...sel].sort().join(); nudge.t = Date.now(); nudge.rev = circuitRev;
+  return true;
+}
 function startDrag(gx, gy) {
   const ps = doc.parts.filter(p => sel.has(p.id)); let cx = gx, cy = gy;
   if (ps.length === 1) { cx = ps[0].x; cy = ps[0].y; } else if (ps.length) { cx = sn(ps.reduce((a, p) => a + p.x, 0) / ps.length); cy = sn(ps.reduce((a, p) => a + p.y, 0) / ps.length); }
@@ -1344,7 +1498,7 @@ function commitField(p, field, v) {
   snap(); p.v = { ...p.v, [k]: k === "name" ? v : v.replace(/µ|μ/g, "u") }; changed();
 }
 // enable / disable in place (AWR style): a disabled part stays on the schematic but is left out of every simulation
-const canOff = p => p && !["note", "vprobe", "iprobe"].includes(p.t);
+const canOff = p => p && !["note", "vprobe", "iprobe", "dprobe"].includes(p.t);
 function toggleOff(ids = sel) {
   const ps = doc.parts.filter(p => ids.has(p.id) && canOff(p)); if (!ps.length) return false;
   snap(); const dis = ps.some(p => !p.off); ps.forEach(p => { if (dis) p.off = true; else delete p.off; });
@@ -1414,13 +1568,15 @@ function selectAll() { doc.parts.forEach(p => sel.add(p.id)); doc.wires.forEach(
 
 // ---------------- clipboard (cut / copy / paste)
 let clip = null;
-function copySel(cut, place = true) {
+function copySel(cut, place = false) {
   const ps = doc.parts.filter(p => sel.has(p.id)), ws = doc.wires.filter(w => sel.has(w.id));
   if (!ps.length && !ws.length) { toast("Select something first."); return; }
   clip = JSON.parse(JSON.stringify({ parts: ps, wires: ws, lib: ULIB.filter(u => ps.some(p => p.lib === u.name || p.v.model === u.name)) }));
   try { navigator.clipboard.writeText(JSON.stringify({ tunasimlab: 1, ...clip })).catch(() => {}); } catch {}
   if (cut) delSel();
-  if (place) { startPaste(); toast(`${cut ? "Cut" : "Copied"} ${ps.length} part${ps.length === 1 ? "" : "s"}${ws.length ? ` and ${ws.length} wire${ws.length === 1 ? "" : "s"}` : ""} — click to place, Esc to keep it on the clipboard.`); }
+  const what = `${ps.length} part${ps.length === 1 ? "" : "s"}${ws.length ? ` and ${ws.length} wire${ws.length === 1 ? "" : "s"}` : ""}`;
+  if (place) { startPaste(); toast(`${cut ? "Cut" : "Copied"} ${what} — click to place, Esc to keep it on the clipboard.`); }
+  else toast(`${cut ? "Cut" : "Copied"} ${what}. Paste with Ctrl+V.`);
 }
 function startPaste() {
   if (!clip) { toast("Nothing to paste. Copy something first (Ctrl+C)."); return; }
@@ -1506,7 +1662,8 @@ function propsDialog(p) {
   if (p.t === "VDC") body = nameRow + row("Voltage (V)", "v.dc", p.v.dc) + row("Internal resistance Rs (Ω)", "v.rs", p.v.rs ?? "0", "0 = ideal source");
   if (p.t === "port") body = `<div class="cols2">${row("Port number", "v.num", p.v.num)}${row("Impedance Z (Ω)", "v.z", p.v.z)}</div><div class="note">In AC analysis the port selected as excitation becomes a source of 2 V EMF behind Z (1 V incident), every other port is a Z termination; in DC, transient and noise every port is just a Z resistor to ground. S-parameters are chosen in the AC graph's settings.</div>`;
   if (p.t === "I") body = nameRow + row("DC current (A)", "v.dc", p.v.dc) + row("AC magnitude (A)", "v.acm", p.v.acm, "0 = none");
-  if (p.t === "label") body = row("Net name", "v.name", p.v.name) + `<div class="note">Labels with the same name are connected. “0” or “GND” means ground.</div>`;
+  if (p.t === "label" && !isPwr(p)) body = row("Net name", "v.name", p.v.name) + `<div class="note">Labels with the same name are connected. “0” or “GND” means ground.</div>`;
+  if (isPwr(p)) body = `<div class="cols2">${row("DC voltage (V)", "v.dc", p.v.dc, "3.3 · or an equation variable")}${row("Net name", "v.name", p.v.name, "VCC")}</div><div class="note">Feeds its net from an ideal DC source to ground — no separate supply source needed. Power ports and net labels with the same name are the same net. In AC and noise analyses the supply is an AC ground.</div>`;
   if (p.t === "opamp") body = nameRow + row("DC gain (V/V)", "v.a0", p.v.a0, "100k") + row("Gain-bandwidth", "v.gbw", p.v.gbw, "100M") + `<div class="note">Single-pole ideal model; no output or supply limits.</div>`;
   if (p.t === "vprobe") body = nameRow + `<div class="note">Measures the voltage of its net to ground. Pick which probes to plot when you add an analysis. Drag the label box to move it; Space resets its direction.</div>`;
   if (p.t === "iprobe") body = nameRow + `<div class="note">A 0 V measurement source in series; measures the current flowing from + to −.</div>`;
@@ -1548,12 +1705,13 @@ function applyProps(p, tmp) {
     else if (!["sig", "rep", "pts", "name", "text"].includes(kk)) v = String(v).trim().replace(/µ|μ/g, "u");
     tmp[kk] = v;
   });
+  if (isPwr(p)) { if (!String(tmp.dc || "").trim()) { toast("Enter the DC voltage.", true); return false; } if (!String(tmp.name || "").trim() || p.v.name === pwrAuto(p.v.dc) && tmp.name === p.v.name) tmp.name = pwrAuto(tmp.dc); if (isFinite(E(tmp.dc))) lastPwr = tmp.dc; }
   p.v = tmp; changed(); doc.graphs.forEach(g => isShown(g.id) && drawGraph(g.id));
 }
 
 // ================================================================ notes
 function noteDialog(n, g) {
-  if (!n) return; const v = g ? n : n.v;
+  if (!n) return; if (!g && isEqn(n)) return eqnDialog(n); const v = g ? n : n.v;
   const sizes = ["9", "10", "11", "12", "13", "14", "16", "18", "20", "24", "28", "36"].map(x => [x, x + " px"]);
   openDlg({ title: g ? `Note on “${g.name}”` : "Note", body: `<textarea class="code" id="ntT" style="min-height:120px;font-family:var(--sans);font-size:14px">${esc(v.text ?? "")}</textarea>
     <div class="cols2">${srow("Font size", "size", String(v.size || (g ? 13 : 12)), sizes)}<div class="row"><label for="ntC">Text colour</label><input id="ntC" type="color" value="${v.color || "#1b1f24"}" style="height:34px;padding:2px"></div></div>
@@ -1589,7 +1747,7 @@ function probeList(g) {
 }
 function simDialog(g, isNew) {
   if (!g) return;
-  const s = g.set, srcs = doc.parts.filter(SRC), vps = doc.parts.filter(p => p.t === "vprobe");
+  const s = g.set, srcs = doc.parts.filter(SRC), vps = doc.parts.filter(isVProbe);
   const srcOpts = srcs.length ? srcs.map(p => [p.ref, p.ref + " · " + PDEF[p.t].name]) : [["", "— no source —"]];
   let b = row("Graph name", "name", g.name) + `<fieldset class="fs"><legend>${esc(ANA[g.ana])} parameters</legend>`;
   if (g.ana === "op") b += `<div class="note">Lists every node voltage and source current; probes are highlighted and voltages are shown on the schematic.</div>`;
@@ -1615,8 +1773,8 @@ function simDialog(g, isNew) {
     b += `<fieldset class="fs"><legend>Ports & S-parameters</legend>${srow("Excitation port for probe traces", "s.drive", s.drive || ports[0].v.num, ports.map(p => [p.v.num, `Port ${p.v.num} (${fmtEng(E(p.v.z) || 50, "Ω", 3)})`]))}<div class="spgrid">${ports.flatMap(pi => ports.map(pj => `S${pi.v.num}${pj.v.num}`)).map(n => `<label class="chk"><input type="checkbox" data-sp="${n}"${sp.has(n) ? " checked" : ""}>${n}</label>`).join("")}</div><div class="note">S<sub>ij</sub>: wave out of port i when port j is driven (each driven port is one extra simulation). Shown in dB + phase like any AC trace.</div></fieldset>`; }
   if (g.ana === "ac") b += `<fieldset class="fs"><legend>Display</legend><div class="cols2">${srow("Reference (gain)", "ref", g.ref, [["", "none (absolute)"], ...vps.map(p => [p.id, p.ref])])}${srow("Axis", "disp", g.disp, [["dbphase", "dB + phase"], ["db", "dB only"], ["mag", "linear magnitude"]])}</div><div class="note">With a reference, each probe is divided by it (e.g. Out / In = gain).</div></fieldset>`;
   if (g.ana !== "op") {
-    const m = g.multi, ps = doc.parts.filter(p => SWEEPK[p.t]), p0 = ps.find(q => q.id === m.step.pid) || ps[0], keys = p0 ? SWEEPK[p0.t] : [];
-    b += `<details class="more"${m.mode !== "off" ? " open" : ""}><summary>Parameter sweep / Monte Carlo${m.mode !== "off" ? " — " + (m.mode === "step" ? "sweep on" : "Monte Carlo on") : ""}</summary><div style="margin-top:10px">${srow("Mode", "m.mode", m.mode, [["off", "Off"], ["step", "Parameter sweep"], ["mc", "Monte Carlo"]])}<div id="mstep"${m.mode === "step" ? "" : " hidden"}>${srow("Part", "m.pid", p0 ? p0.id : "", ps.map(q => [q.id, q.ref + " · " + (q.t === "lib" ? q.lib : PDEF[q.t].name)]))}${srow("Property", "m.key", keys.some(k => k[0] === m.step.key) ? m.step.key : keys[0]?.[0] || "", keys)}${row("Values", "m.vals", m.step.vals, "100 249 1k  ·  lin 100 1k 10  ·  log 10 10k 7")}<div class="note">A list, linear (<b>lin a b n</b>) or logarithmic (<b>log a b n</b>). For a model sweep type model names: 2N3904 BC547B. At most 50 steps.</div></div><div id="mmc"${m.mode === "mc" ? "" : " hidden"}><div class="cols2">${row("Runs", "m.n", m.mc.n)}${srow("Distribution", "m.dist", m.mc.dist, [["gauss", "Gaussian (tolerance = 3σ)"], ["uniform", "Uniform"]])}</div><div class="note">R, C and L values vary within each part's tolerance (default R 1 %, C/L 5 %; change it in the part's properties). The nominal curve is drawn thick.</div></div></div></details>`;
+    const m = g.multi, ps = doc.parts.filter(p => (sweepKeys(p) || []).length), p0 = ps.find(q => q.id === m.step.pid) || ps[0], keys = p0 ? sweepKeys(p0) : [];
+    b += `<details class="more"${m.mode !== "off" ? " open" : ""}><summary>Parameter sweep / Monte Carlo${m.mode !== "off" ? " — " + (m.mode === "step" ? "sweep on" : "Monte Carlo on") : ""}</summary><div style="margin-top:10px">${srow("Mode", "m.mode", m.mode, [["off", "Off"], ["step", "Parameter sweep"], ["mc", "Monte Carlo"]])}<div id="mstep"${m.mode === "step" ? "" : " hidden"}>${srow("Part", "m.pid", p0 ? p0.id : "", ps.map(q => [q.id, isEqn(q) ? "Equations · variable" : isPwr(q) ? `${q.v.name} · DC power port` : q.ref + " · " + (q.t === "lib" ? q.lib : PDEF[q.t].name)]))}${srow("Property", "m.key", keys.some(k => k[0] === m.step.key) ? m.step.key : keys[0]?.[0] || "", keys)}${row("Values", "m.vals", m.step.vals, "100 249 1k  ·  lin 100 1k 10  ·  log 10 10k 7")}<div class="note">A list, linear (<b>lin a b n</b>) or logarithmic (<b>log a b n</b>). For a model sweep type model names: 2N3904 BC547B. At most 50 steps.</div></div><div id="mmc"${m.mode === "mc" ? "" : " hidden"}><div class="cols2">${row("Runs", "m.n", m.mc.n)}${srow("Distribution", "m.dist", m.mc.dist, [["gauss", "Gaussian (tolerance = 3σ)"], ["uniform", "Uniform"]])}</div><div class="note">R, C and L values vary within each part's tolerance (default R 1 %, C/L 5 %; change it in the part's properties). The nominal curve is drawn thick.</div></div></div></details>`;
   }
   openDlg({ title: isNew ? `New analysis: ${ANA[g.ana]}` : `Analysis settings: ${g.name}`, body: b, buttons: [{ label: "Cancel" }, { label: isNew ? "Add" : "Save", act: () => saveSim(g, isNew, false) }, { label: isNew ? "Add and run" : "Save and run", cls: "pri", act: () => saveSim(g, isNew, true) }] });
   dlg.querySelector("[data-k='s.mode']")?.addEventListener("change", e => { $("#lsP", dlg).hidden = e.target.value === "freq"; $("#lsF", dlg).hidden = e.target.value !== "freq"; });
@@ -1625,7 +1783,7 @@ function simDialog(g, isNew) {
     const conv = (v, toDbm) => { const p = srcPart(dlg.querySelector("[data-k='s.src']").value), rs = p ? E(p.v.rs) || 0 : 0; if (!(rs > 0)) return v; if (toDbm) { const a = E(v); return a > 0 ? (10 * Math.log10(a * a / (8 * rs) / 1e-3)).toFixed(1) : v; } const x = parseFloat(v); return isFinite(x) ? gnum(+Math.sqrt(8 * rs * 1e-3 * 10 ** (x / 10)).toPrecision(3)) : v; };
     ["s.start", "s.stop", "s.lvl"].forEach(k => { const i = f(k); if (i) i.value = conv(i.value, d); }); });
   dlg.querySelector("[data-k='m.mode']")?.addEventListener("change", e => { $("#mstep", dlg).hidden = e.target.value !== "step"; $("#mmc", dlg).hidden = e.target.value !== "mc"; });
-  dlg.querySelector("[data-k='m.pid']")?.addEventListener("change", e => { const p = doc.parts.find(q => q.id === e.target.value), ks = p ? SWEEPK[p.t] : []; dlg.querySelector("[data-k='m.key']").innerHTML = ks.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join(""); });
+  dlg.querySelector("[data-k='m.pid']")?.addEventListener("change", e => { const p = doc.parts.find(q => q.id === e.target.value), ks = p ? sweepKeys(p) || [] : []; dlg.querySelector("[data-k='m.key']").innerHTML = ks.map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join(""); });
   dlg.querySelector("[data-act='placeprobe']")?.addEventListener("click", () => { closeDlg(); setTool("place:vprobe"); toast("Click a net to drop the probe, then add the analysis again."); });
 }
 function saveSim(g, isNew, run) {
@@ -1673,9 +1831,9 @@ const BASIC = [["R", "Resistor", "RES · value, tolerance"], ["C", "Capacitor", 
 TILEART.njf = PDEF.J.body({ v: { model: "" } }); TILEART.pjf = PDEF.J.body({ v: { model: "" } }).replace('points="-6,0 -11,-3 -11,3"', 'points="-14,0 -9,-3 -9,3"');
 function catalog() {
   const cats = [
-    { id: "passive", name: "Passives & basics", items: BASIC.filter(b => ["R", "C", "L", "gnd", "label"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })) },
-    { id: "sources", name: "Sources", items: BASIC.filter(b => ["VDC", "VAC", "I"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })) },
-    { id: "probes", name: "Probes", items: [{ n: "Voltage probe", s: "PROBE · net voltage to ground", f: "generic", place: () => setTool("place:vprobe") }, { n: "Current probe", s: "PROBE · series current", f: "generic", place: () => setTool("place:iprobe") }] },
+    { id: "passive", name: "Passives & basics", items: [...BASIC.filter(b => ["R", "C", "L", "gnd", "label"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "Equation block", s: "VARIABLES · cap = 10n, use cap as a value", f: "generic", place: () => setTool("place:eqn") }] },
+    { id: "sources", name: "Sources", items: [...BASIC.filter(b => ["VDC", "VAC", "I"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "DC power port", s: "SUPPLY · VCC / +5V on a pin, no source needed", f: "generic", place: () => setTool("place:pwr") }] },
+    { id: "probes", name: "Probes", items: [{ n: "Voltage probe", s: "PROBE · net voltage to ground", f: "generic", place: () => setTool("place:vprobe") }, { n: "Current probe", s: "PROBE · series current", f: "generic", place: () => setTool("place:iprobe") }, { n: "Differential probe", s: "PROBE · v(+) − v(−) between two nets", f: "generic", place: () => setTool("place:dprobe") }] },
     { id: "bead", name: "Ferrite beads", items: [] },
     { id: "opamp", name: "Op-amps — general & precision", items: [{ n: "Ideal op-amp", s: "IC OPAMP ideal · single pole, GBW set", f: "generic", place: () => setTool("place:opamp") }] },
     { id: "opamp-hs", name: "Op-amps — high speed", items: [] },
@@ -1706,7 +1864,7 @@ const CATTAGS = {
   nmos: "nchannel nmos nfet mosfet mos fet transistor transistor", pmos: "pchannel pmos pfet mosfet mos fet transistor transistor",
   "d-gen": "diode diyot signal", "d-sch": "diode diyot schottky", "d-zen": "diode diyot zener", "d-rec": "diode diyot rectifier fast recovery", "d-led": "led diode diyot light", "d-var": "varactor varicap diode diyot tuning", block: "user block"
 };
-const ITEMTAGS = { Resistor: "resistor direnc res", Capacitor: "capacitor kondansator kapasitor cap", Inductor: "inductor bobin coil endukt", Ground: "ground toprak gnd", "Net label": "net label etiket",
+const ITEMTAGS = { Resistor: "resistor direnc res", Capacitor: "capacitor kondansator kapasitor cap", Inductor: "inductor bobin coil endukt", Ground: "ground toprak gnd", "Net label": "net label etiket", "DC power port": "dc power port supply besleme vcc vdd vee rail guc", "Equation block": "equation variable parameter denklem degisken esitlik", "Differential probe": "differential diff probe prob fark",
   "DC voltage source": "dc voltage source gerilim kaynak battery pil", "AC / signal source": "ac signal source generator sinyal kaynak sine pulse rf", "Current source": "current source akim kaynak" };
 const normQ = t => String(t).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ı/g, "i").replace(/[–—\-_/·,;:()\[\]"'+]/g, " ").replace(/\s+/g, " ").trim();
 function queryTokens(q) {
@@ -2045,7 +2203,7 @@ function onPart(m) {
   (m.errors || []).forEach(e => j.errs.set(e, (j.errs.get(e) || 0) + 1));
   if (m.fatal) { j.errs.set("ngspice hit a fatal error and was restarted — usually a malformed or incompatible model line.", 1); r.aborted = true; finishAll(); restartWorker(); return; }
   if (m.result && j.g.ana === "ls") {   // keep only the harmonics of this sweep point
-    const q = j.q[r.vi], ls = j.tm.ls, cols = m.result.cols, t = cols[0].re, col = n => cols.find(c => c.name.toLowerCase() === n), vo = col(ls.out), vi = ls.inp ? col(ls.inp) : null;
+    const q = j.q[r.vi], ls = j.tm.ls, cols = m.result.cols, t = cols[0].re, col0 = n => cols.find(c => c.name.toLowerCase() === n), col = n => col0(n) || diffCol(col0, n), vo = col(ls.out), vi = ls.inp ? col(ls.inp) : null;
     const nM = Math.max(1, parseInt(j.g.set.meas) || 4), ppp = Math.max(16, Math.min(1000, parseInt(j.g.set.ppp) || 100));
     if (vo && t.length > 4 && (!ls.inp || vi)) { const ho = lsHarm(t, vo.re, q.pt.f, nM, ppp), hi = vi ? lsHarm(t, vi.re, q.pt.f, nM, ppp) : null;
       j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, pi: q.pi, met: { x: q.pt.x, amp: q.pt.amp, o1: ho[0], o2: Math.hypot(...ho[1]), o3: Math.hypot(...ho[2]), i1: hi ? hi[0] : [0, -q.pt.amp] } }); }
@@ -2068,6 +2226,7 @@ function finishJob(j) {
   const byV = new Map(); j.runs.forEach(x => { if (!byV.has(x.vi)) byV.set(x.vi, []); byV.get(x.vi).push(x); });
   const merged = [...byV.values()].map(rs => { const prim = rs.find(x => x.dr === j.d0) || rs[0], cols = new Map(prim.r.cols.slice(kind === "op" ? 0 : 1).map(c => [c.name.toLowerCase(), c]));
     rs.forEach(x => { if (x.dr != null) x.r.cols.slice(1).forEach(c => cols.set(c.name.toLowerCase() + "@" + x.dr, c)); });
+    [...j.tm.map.map(m => m.v), j.tm.refV].forEach(v => { if (v && v.startsWith("vd(") && !cols.has(v)) { const c = diffCol(k => cols.get(k), v); if (c) cols.set(v, c); } });
     return { label: prim.label, nominal: prim.nominal, x: prim.r.cols[0].re, n: prim.r.numPoints, cols }; });
   RES[g.id] = { kind, multi: merged.length > 1 ? g.multi.mode : null, map: j.tm.map, refV: j.tm.refV, refLabel: j.tm.refLabel, ms: j.ms, at: new Date(), nl0: j.nl0, dr0: j.d0, rev: circuitRev, stale: false, runs: merged };
   if (kind === "op") { opRes = new Map(j.runs[0].r.cols.map(c => [c.name.toLowerCase(), c.re[0]])); render(); }
@@ -2127,12 +2286,13 @@ const FONT = "12.5px 'IBM Plex Sans', system-ui, sans-serif", FONTB = "600 12.5p
 function viewFor(id) {
   if (views.has(id)) return views.get(id);
   const el = document.createElement("section"); el.className = "view gview"; el.dataset.g = id;
-  el.innerHTML = `<div class="gbar"><span class="ic"></span><b></b><span class="meta"></span><span class="sp"></span><button class="gb" data-a="mk" title="Add or remove markers and cursors">Markers ▾</button><button class="gb" data-a="ro" title="Cursor readout window">Readout</button><button class="gb" data-a="ms" title="Measurements window">Measure</button><button class="gb" data-a="lg" title="Legend">Legend</button><button class="gb" data-a="split" title="Split the traces into separate stacked plots">Split</button><button class="gb" data-a="frz" title="Freeze: keep the current curves in the background to compare with the next run">Freeze</button><button class="gb" data-a="clr" title="Clear the frozen curves">Clear</button><button class="gb" data-a="fit" title="Fit (double-click the graph)">Fit</button><button class="gb" data-a="set" title="Analysis settings">Settings</button><button class="gb pri" data-a="run">▶ Run</button></div><div class="pbox"><canvas></canvas><div class="empty"></div><div class="floats"></div><div class="stale" hidden><span>The schematic changed since this result was computed.</span><button class="btn pri" data-a="run">▶ Run again</button></div></div>`;
+  el.innerHTML = `<div class="gbar"><span class="ic"></span><b></b><span class="meta"></span><span class="sp"></span><button class="gb" data-a="mk" title="Add or remove markers and cursors">Markers ▾</button><button class="gb" data-a="ro" title="Cursor readout window">Readout</button><button class="gb" data-a="ms" title="Measurements window">Measure</button><button class="gb" data-a="lg" title="Legend">Legend</button><button class="gb" data-a="split" title="Split the traces into separate stacked plots">Split</button><button class="gb" data-a="frz" title="Freeze: keep the current curves in the background to compare with the next run">Freeze</button><button class="gb" data-a="clr" title="Clear the frozen curves">Clear</button><button class="gb" data-a="xs" title="X axis scale: logarithmic or linear">X: Log</button><button class="gb" data-a="fit" title="Fit (double-click the graph)">Fit</button><button class="gb" data-a="set" title="Analysis settings">Settings</button><button class="gb pri" data-a="run">▶ Run</button></div><div class="pbox"><canvas></canvas><div class="empty"></div><div class="floats"></div><div class="stale" hidden><span>The schematic changed since this result was computed.</span><button class="btn pri" data-a="run">▶ Run again</button></div></div>`;
   el.querySelector(".gbar").addEventListener("click", e => {
     const a = e.target.closest("[data-a]"); if (!a) return; const g = gById(id);
     if (a.dataset.a === "run") runGraphs([g]);
     if (a.dataset.a === "set") simDialog(g, false);
     if (a.dataset.a === "fit") fitGraph(id);
+    if (a.dataset.a === "xs") { g.ui ||= {}; g.ui.xlin = !g.ui.xlin; if (VS[id]) { VS[id].pview = null; VS[id].yv = null; } persist(); drawGraph(id); }
     if (a.dataset.a === "mk") markerMenu(a, g);
     if (a.dataset.a === "split") { g.split = !g.split; persist(); drawGraph(id); }
     if (a.dataset.a === "frz") { const r = RES[id]; if (!r || r.failed) { toast("Run the graph first, then freeze its curves."); return; } const f = FROZEN[id] ||= []; if (f.length >= 8) { f.shift(); dropFrozenMarkers(gById(id), f); } f.push({ res: r, at: new Date(), id: "F" + (++frzSeq) }); toast(`Frozen (${f.length}). Change the circuit and run again to compare.`); drawGraph(id); }
@@ -2209,6 +2369,8 @@ function drawGraph(id) {
   el.querySelector(".gbar b").textContent = g.name; el.querySelector(".gbar .meta").textContent = graphMeta(g); el.querySelector(".gbar .ic").innerHTML = tabIcon(id);
   ["ro", "ms", "lg"].forEach(k => { const b = el.querySelector(`[data-a=${k}]`); b.setAttribute("aria-pressed", uiOf(g, k).open ? "true" : "false"); b.hidden = g.ana === "op"; });
   el.querySelector("[data-a=mk]").hidden = el.querySelector("[data-a=fit]").hidden = g.ana === "op";
+  { const xb = el.querySelector("[data-a=xs]"), r0 = RES[id], kk = r0 && !r0.failed ? r0.kind : g.ana === "ls" ? (g.set.mode === "freq" ? "lsf" : g.set.unit === "dBm" ? "lspd" : "lspv") : g.ana;
+    xb.hidden = !isLogX(kk); xb.textContent = g.ui && g.ui.xlin ? "X: Lin" : "X: Log"; xb.setAttribute("aria-pressed", g.ui && g.ui.xlin ? "true" : "false"); }
   const res = RES[id];
   if (g.ana === "op") return drawOp(g, el, res);
   el.querySelector(".pbox").style.display = ""; el.querySelector(".opwrap")?.remove();
@@ -2235,7 +2397,7 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
   cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); const c = cv.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, H);
   if (pal === PRINTPAL) { c.fillStyle = "#fff"; c.fillRect(0, 0, W, H); }
   const ink = pal.ink, mut = pal.mut, gridC = pal.grid, panel = pal.panel, acc = pal.acc;
-  const k = res.kind, logx = isLogX(k), runs = res.runs;
+  const k = res.kind, logx = isLogX(k) && !(g.ui && g.ui.xlin), runs = res.runs;
   const X0 = Math.min(...runs.map(r => r.x[0])), X1 = Math.max(...runs.map(r => r.x[r.x.length - 1]));
   if (!st.pview) st.pview = { x0: X0, x1: X1 };
   const pv = st.pview;
@@ -2661,7 +2823,7 @@ function drawOp(g, el, res) {
   let w = el.querySelector(".opwrap"); if (!w) { w = document.createElement("div"); w.className = "opwrap"; el.appendChild(w); w.addEventListener("change", e => { if (e.target.id) { opShow = e.target.checked; render(); } }); w.addEventListener("click", e => { if (e.target.closest("[data-a=run]")) runGraphs([gById(g.id)]); }); }
   if (!res || res.failed) { w.innerHTML = `<div class="empty" style="position:static;padding:40px">${res && res.failed ? `<div class="err">${esc(res.msg)}</div>` : "<div>The DC operating point hasn't been computed yet.</div>"}<div><button class="btn pri" data-a="run">▶ Run</button></div></div>`; return; }
   const vals = new Map([...res.runs[0].cols].map(([k, c]) => [k, c.re[0]])), nt = nets();
-  const probeRows = doc.parts.filter(isProbe).map(p => { const v = p.t === "vprobe" ? `v(${nt.nameOf(nt.rootOfPin(p.id, 0)).toLowerCase()})` : `i(viprb_${spName(p, "A").toLowerCase()})`; return [p.ref, v, vals.get(v) ?? (v === "v(0)" ? 0 : undefined), p.t === "vprobe" ? "V" : "A"]; });
+  const probeRows = doc.parts.filter(isProbe).map(p => { const v = probeV(p, nt); return [p.ref, v.replace(/^vd\(([^,]+),([^)]+)\)$/, "v($1) − v($2)"), probeVal(vals, v), isVProbe(p) ? "V" : "A"]; });
   const rows = [...vals].filter(([k]) => !k.includes(".") && !k.includes("#") && !k.startsWith("i(viprb"));
   w.innerHTML = `<label class="chk" style="display:inline-flex;margin-bottom:10px"><input type="checkbox" id="opShowCb"${opShow ? " checked" : ""}>Show voltages on the schematic</label>` +
     (probeRows.length ? `<table><tr><th>Probe</th><th>Variable</th><th>Value</th></tr>${probeRows.map(r => `<tr class="pr"><td>${esc(r[0])}</td><td>${esc(r[1])}</td><td>${esc(fmtEng(r[2], r[3], 5))}</td></tr>`).join("")}</table>` : "") +
@@ -2728,7 +2890,7 @@ async function graphImage(g) {
 function opRowsFor(g) {
   const res = RES[g.id]; if (!res || res.failed) return [];
   const vals = new Map([...res.runs[0].cols].map(([k, c]) => [k, c.re[0]])), nt = nets(), rows = [];
-  doc.parts.filter(isProbe).forEach(p => { const v = p.t === "vprobe" ? `v(${nt.nameOf(nt.rootOfPin(p.id, 0)).toLowerCase()})` : `i(viprb_${spName(p, "A").toLowerCase()})`; rows.push({ color: "#c2410c", c: [`${p.ref}  ${v}`, fmtEng(vals.get(v) ?? (v === "v(0)" ? 0 : undefined), p.t === "vprobe" ? "V" : "A", 5)] }); });
+  doc.parts.filter(isProbe).forEach(p => { const v = probeV(p, nt); rows.push({ color: "#c2410c", c: [`${p.ref}  ${v.replace(/^vd\(([^,]+),([^)]+)\)$/, "v($1) − v($2)")}`, fmtEng(probeVal(vals, v), isVProbe(p) ? "V" : "A", 5)] }); });
   [...vals].filter(([k]) => !k.includes(".") && !k.includes("#") && !k.startsWith("i(viprb")).forEach(([k, v]) => rows.push({ c: [k, fmtEng(v, k.startsWith("v(") ? "V" : "A", 5)] }));
   return rows;
 }
@@ -3141,6 +3303,7 @@ document.addEventListener("keydown", e => {
   if (mod && kl === "x") { e.preventDefault(); copySel(true); return; }
   if (mod && kl === "v") { if (clip) { e.preventDefault(); startPaste(); } return; }
   if (mod && kl === "d") { e.preventDefault(); duplicate(); return; }
+  if (mod && !e.altKey && k.startsWith("Arrow")) { const v = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[k]; if (v && nudgeSel(v[0], v[1], e.shiftKey)) e.preventDefault(); return; }
   if (mod && kl === "a") { e.preventDefault(); selectAll(); return; }
   if (mod || e.altKey) return;
   if (k === "Escape") { if (cancelOp()) return; if (draft) finishWire(false); setTool("select"); sel.clear(); segSel = null; render(); return; }

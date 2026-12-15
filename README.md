@@ -13,7 +13,8 @@ Designed by TunaBoy.
 
 ## Features
 
-- Schematic editor: Altium-style wiring, segment drag, net labels, probes, enable/disable parts, undo
+- Schematic editor: Altium-style wiring with crossing hops, segment drag, Ctrl+arrow nudge, net labels, DC power ports,
+  voltage / current / differential probes, AWR-style equation blocks (variables as part values), enable/disable parts, undo
 - Analyses: operating point, DC sweep, transient, AC (with S-parameters at ports), noise (noise figure or density),
   large signal (P1dB, harmonics, AM-PM; output in dBm and/or volts)
 - Parameter sweep and Monte Carlo

@@ -376,6 +376,12 @@ const nid = () => "o" + Date.now().toString(36) + (uid++);
 // designator prefix: ferrite beads are FB, other library parts U
 // two-terminal library parts: ferrite beads and manufacturers' capacitors / inductors
 const isTwoT = k => k === "bead" || k === "cap" || k === "ind";
+function libVal(e) {
+  if (!e || !isTwoT(e.kind)) return "";
+  if (e.val) return e.val;
+  const m = /(?:CAP|IND)\s+([\d.]+)\s*([fpnuµm]?)(F|H)/.exec(e.desc || ""); if (m) return `${m[1]} ${m[2]}${m[3]}`;
+  const b = /([\d.]+)\s*Ω\s*@\s*([\d.]+\s*[kMG]?Hz)/.exec(e.desc || ""); return b ? `${b[1]} Ω @${b[2].replace(/\s/g, "")}` : "";
+}
 const refPre = p => { if (p.t !== "lib") return PDEF[p.t].pre; const k = (libGet(p.lib) || {}).kind; return k === "bead" ? "FB" : k === "cap" ? "C" : k === "ind" ? "L" : PDEF[p.t].pre; };
 const xName = p => "X" + spName(p, refPre(p) || "U");
 function nextRef(pre, taken) {
@@ -949,11 +955,16 @@ function textLayout(p) {
   if (lk === "fda") out.push(R(b[0] + 34, b[1] - 17, "end"), V(b[0] + 34, b[1] - 4, "end"));
   else if (lk === "block") out.push(R(b[0] + 10, b[1] - 17, "start"), V(b[0] + 10, b[1] - 4, "start"));
   else if (p.t === "opamp" || (p.t === "lib" && !isTwoT(lk))) out.push(R(b[2] + 4, b[3] - 14, "start"), V(b[2] + 4, b[3] - 1, "start"));
+  else if (p.t === "lib" && libVal(libGet(p.lib))) {   // manufacturer C / L / bead: reference and value, part number in small type
+    const pv = libVal(libGet(p.lib)), PV = (x, y, a) => ({ k: "pv", s: pv, x, y, a, px: 11, wt: 600, cls: "val" }), PN = (x, y, a) => ({ k: "val", s: val, x, y, a, px: 9, wt: 400, cls: "ref", st: "font-size:9px" });
+    if (b[2] - b[0] > b[3] - b[1]) { const wr = twidth(ref, 10.5), wv = twidth(pv, 11, 600), x0 = (b[0] + b[2]) / 2 - (wr + 4 + wv) / 2; out.push(R(x0, b[1] - 5, "start"), PV(x0 + wr + 4, b[1] - 5, "start"), PN((b[0] + b[2]) / 2, b[3] + 10, "middle")); }
+    else { const yc = (b[1] + b[3]) / 2; out.push(R(b[2] + 5, yc - 8, "start"), PV(b[2] + 5, yc + 5, "start"), PN(b[2] + 5, yc + 16, "start")); }
+  }
   else if (b[2] - b[0] > b[3] - b[1]) { const wr = twidth(ref, 10.5), wv = val ? twidth(val, 11, 500) : 0, gap = val ? 4 : 0, x0 = (b[0] + b[2]) / 2 - (wr + gap + wv) / 2; out.push(R(x0, b[1] - 5, "start"), V(x0 + wr + gap, b[1] - 5, "start")); }
   else out.push(R(b[2] + 5, (b[1] + b[3]) / 2 - 2, "start"), V(b[2] + 5, (b[1] + b[3]) / 2 + 11, "start"));
   return out.filter(t => t.s).map(t => {
     const o = p.to && p.to[t.k]; if (o) { t.x += o[0]; t.y += o[1]; }
-    const ls = t.s.split("\n"), w = Math.max(...ls.map(l => twidth(l, t.px, t.wt))), x0 = t.a === "end" ? t.x - w : t.x;
+    const ls = t.s.split("\n"), w = Math.max(...ls.map(l => twidth(l, t.px, t.wt))), x0 = t.a === "end" ? t.x - w : t.a === "middle" ? t.x - w / 2 : t.x;
     t.box = [x0 - 1, t.y - t.px * .85, x0 + w + 1, t.y + t.px * .3 + (ls.length - 1) * 13]; return t;
   });
 }
@@ -989,7 +1000,7 @@ function partSVG(p, cls = "", ex = false) {
   const t = p.t === "port" && (p.rot & 3) === 2 ? `translate(${p.x},${p.y}) scale(${p.mir ? 1 : -1},1)` : `translate(${p.x},${p.y}) rotate(${(p.rot & 3) * 90})${p.mir ? " scale(-1,1)" : ""}`;
   let out = `<g class="part${s}${off}${p.t === "iprobe" ? " iprb" : ""} ${cls}"><g transform="${t}">${partBody(p)}</g>`;
   if (p.off) { const b = wbox(p); out += `<path class="offx" d="M${b[0] - 3} ${b[1] - 3}L${b[2] + 3} ${b[3] + 3}M${b[2] + 3} ${b[1] - 3}L${b[0] - 3} ${b[3] + 3}"/>`; }
-  textLayout(p).forEach(x => { const ls = x.s.split("\n"); out += `<text class="${x.cls} ptx" x="${x.x}" y="${x.y}"${x.a !== "start" ? ` text-anchor="${x.a}"` : ""}${p.t === "iprobe" && x.k === "ref" ? ` style="fill:var(--prb);font-weight:600"` : ""}>${ls.length > 1 ? ls.map((l, i) => `<tspan x="${x.x}" dy="${i ? 13 : 0}">${esc(l)}</tspan>`).join("") : esc(x.s)}</text>`; });
+  textLayout(p).forEach(x => { const ls = x.s.split("\n"); out += `<text class="${x.cls} ptx" x="${x.x}" y="${x.y}"${x.a !== "start" ? ` text-anchor="${x.a}"` : ""}${p.t === "iprobe" && x.k === "ref" ? ` style="fill:var(--prb);font-weight:600"` : x.st ? ` style="${x.st}"` : ""}>${ls.length > 1 ? ls.map((l, i) => `<tspan x="${x.x}" dy="${i ? 13 : 0}">${esc(l)}</tspan>`).join("") : esc(x.s)}</text>`; });
   if (p.t === "port") { const [cx, cy] = xf(p, -24, 0); out += `<text class="pnum" x="${cx}" y="${cy}" text-anchor="middle" dominant-baseline="central">${esc(p.v.num)}</text>`; }
   out += pinLabels(p);
   if (p.t === "lib") { const e = libGet(p.lib); if (e && e.kind === "block") PDEF.lib.pins(p).forEach(q => {
@@ -1743,7 +1754,7 @@ function propsDialog(p) {
     `<fieldset class="fs"><legend>Source impedance</legend>${row("Internal resistance Rs (Ω)", "v.rs", tmp.rs ?? "0", "0 = ideal; 50 for an RF generator")}<div class="note">Rs sits in series with the source in every analysis. For a 50 Ω port with S-parameters use the Port symbol.</div></fieldset>`;
   if (p.t === "lib") {
     const e = libGet(p.lib);
-    body = nameRow + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
+    body = nameRow + (e && libVal(e) ? `<div class="row"><label>Value</label><input value="${esc(libVal(e))}" readonly disabled title="Set by the part number — pick another part to change it"></div>` : "") + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
   }
   openDlg({ title, body, buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([p.id]); delSel(); } }, { label: "Cancel" }, { label: "OK", cls: "pri", act: () => applyProps(p, tmp) }] });
   if (p.t === "VAC") { drawSigFields(tmp); dlg.querySelector("[data-k='v.sig']").addEventListener("change", e => { readInto(tmp); tmp.sig = e.target.value; drawSigFields(tmp); }); $(".bd", dlg).addEventListener("input", () => { readInto(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); }); }
@@ -1892,6 +1903,7 @@ const TILEART = {
   bead: `<path class="body" d="M-36 0H-16M16 0H36"/><rect class="body" x="-16" y="-8" width="32" height="16" rx="2"/><path class="body" d="M-8-8v16M8-8v16" style="stroke-width:1.3"/>`,
   vref: `<path class="body" d="M-30-18H30V18H-30ZM-40 0H-30M30 0H40"/><text x="0" y="5" text-anchor="middle" style="font:600 13px sans-serif;fill:currentColor">REF</text>`,
   rfcap: `<g transform="scale(1.1)">${PDEF.C.body()}</g><text x="0" y="27" text-anchor="middle" style="font-size:9px" class="fillbody">C0G · X7R</text>`,
+  pwrind: `<g transform="scale(1.1)">${PDEF.L.body()}</g><path class="body" d="M-24-10H24M-24-13H24" style="stroke-width:1.2"/><text x="0" y="24" text-anchor="middle" style="font-size:9px" class="fillbody">power · saturation</text>`,
   rfind: `<g transform="scale(1.1)">${PDEF.L.body()}</g><text x="0" y="24" text-anchor="middle" style="font-size:9px" class="fillbody">RF · ferrite</text>`,
   njf: '', pjf: '', block: `<path class="body" d="M-20-20H20V20H-20ZM-30-10H-20M-30 10H-20M20-10H30M20 10H30"/>`
 };
@@ -1904,6 +1916,7 @@ function catalog() {
     { id: "probes", name: "Probes", items: [{ n: "Voltage probe", s: "PROBE · net voltage to ground", f: "generic", place: () => setTool("place:vprobe") }, { n: "Current probe", s: "PROBE · series current", f: "generic", place: () => setTool("place:iprobe") }, { n: "Differential probe", s: "PROBE · v(+) − v(−) between two nets", f: "generic", place: () => setTool("place:dprobe") }] },
     { id: "rfcap", name: "Capacitors — manufacturer models", items: [] },
     { id: "rfind", name: "Inductors — manufacturer models", items: [] },
+    { id: "pwrind", name: "Power inductors — manufacturer models", items: [] },
     { id: "bead", name: "Ferrite beads", items: [] },
     { id: "opamp", name: "Op-amps — general & precision", items: [{ n: "Ideal op-amp", s: "IC OPAMP ideal · single pole, GBW set", f: "generic", place: () => setTool("place:opamp") }] },
     { id: "opamp-hs", name: "Op-amps — high speed", items: [] },
@@ -1920,7 +1933,7 @@ function catalog() {
     { id: "block", name: "User blocks", items: [] }
   ];
   const by = Object.fromEntries(cats.map(c => [c.id, c]));
-  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? "rfind" : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), k: e.kw || "", place: () => setTool("place:lib:" + e.name) }));
+  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? (e.cat === "pwrind" ? "pwrind" : "rfind") : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), k: e.kw || "", place: () => setTool("place:lib:" + e.name) }));
   [...userDevs(), ...DEV.values()].forEach(e => { const id = e.d === "d" ? (DTYPE[e.t] || "d-gen") : e.d; by[id].items.push({ n: e.n, s: e.s || DEVNAME[e.d], f: e.f || "", place: () => setTool("place:" + devType(e.d), { v: { model: e.n } }) }); });
   cats.forEach(c => { if (!["passive", "sources", "probes"].includes(c.id)) c.items.sort((a, b) => a.n.localeCompare(b.n, "en", { numeric: true })); c.items.forEach(i => { i.cat = c.name; i.cid = c.id; }); });
   return cats.filter(c => c.items.length || c.id !== "block");
@@ -1928,7 +1941,7 @@ function catalog() {
 // ---------------- smart part search: every word must match (word, prefix, substring or letters in order), ranked
 const CATTAGS = {
   passive: "passive", sources: "source generator kaynak", probes: "probe prob",
-  bead: "ferrite bead ferrit emi filter", rfcap: "capacitor kapasitor kondansator cap mlcc ceramic seramik rf", rfind: "inductor bobin endüktans coil rf chip", opamp: "opamp operational amplifier amp", "opamp-hs": "opamp operational amplifier amp high speed fast hizli", fda: "fda fully differential amplifier adc driver amp",
+  bead: "ferrite bead ferrit emi filter", rfcap: "capacitor kapasitor kondansator cap mlcc ceramic seramik rf", rfind: "inductor bobin endüktans coil rf chip", pwrind: "power inductor guc bobini dc-dc buck boost choke saturation doyma shielded", opamp: "opamp operational amplifier amp", "opamp-hs": "opamp operational amplifier amp high speed fast hizli", fda: "fda fully differential amplifier adc driver amp",
   comp: "comparator karsilastirici", rfamp: "rf mmic amplifier amp lna gain block", rfbjt: "rf transistor transistor bjt bipolar", vref: "voltage reference vref referans",
   njf: "nchannel jfet fet transistor transistor", pjf: "pchannel jfet fet transistor transistor", npn: "npn bjt bipolar transistor transistor", pnp: "pnp bjt bipolar transistor transistor",
   nmos: "nchannel nmos nfet mosfet mos fet transistor transistor", pmos: "pchannel pmos pfet mosfet mos fet transistor transistor",
@@ -3410,5 +3423,5 @@ async function boot() {
   window.addEventListener("resize", () => { if (isShown("sch")) render(); });
 }
 boot();
-window.__spicelab = { libCount, partsBrowser, packDialog, get DEV() { return DEV; }, get doc() { return doc; }, get view() { return view; }, RES, VS, toS: (x, y) => { const r = svg.getBoundingClientRect(); return [r.left + view.tx + view.s * x, r.top + view.ty + view.s * y]; }, buildNetlist, runGraphs, showTab, gById, traceMap, nets, fixPoly, changed, setTool, get sel() { return sel; }, get segSel() { return segSel; }, useDoc, newGraph, unconnected, parseEng, FROZEN, get circuitRev() { return circuitRev; }, textLayout, uploadDialog, fixLayout, renderWork, get tool() { return tool; }, get ghost() { return ghost; } };
+window.__spicelab = { propsDialog, libCount, partsBrowser, packDialog, get DEV() { return DEV; }, get doc() { return doc; }, get view() { return view; }, RES, VS, toS: (x, y) => { const r = svg.getBoundingClientRect(); return [r.left + view.tx + view.s * x, r.top + view.ty + view.s * y]; }, buildNetlist, runGraphs, showTab, gById, traceMap, nets, fixPoly, changed, setTool, get sel() { return sel; }, get segSel() { return segSel; }, useDoc, newGraph, unconnected, parseEng, FROZEN, get circuitRev() { return circuitRev; }, textLayout, uploadDialog, fixLayout, renderWork, get tool() { return tool; }, get ghost() { return ghost; } };
 }

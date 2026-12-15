@@ -303,7 +303,9 @@ const PDEF = {
       return `X${spName(p, "U")} ${n[1]} ${n[0]} ${n[2]} ${nm}`;
     } },
   lib: { name: "Library part", pre: "U", pins: p => libPins(libGet(p.lib)), box: null, def: {}, val: p => p.lib,
-    line: (p, n, ctx) => { const e = libGet(p.lib); if (!e) throw new Error(`${p.ref}: “${p.lib}” is not in the library${libSrc === "none" ? " — load your parts library pack (File → Parts library pack…)" : ""}`); if (!ctx.models.has(e.name)) { const t = modelText(e); if (!t) throw new Error(`${p.ref}: the model of ${e.name} is still loading — run again in a moment.`); ctx.models.set(e.name, fixPoly(t)); } return `${xName(p)} ${n.join(" ")} ${e.subckt}`; } }
+    line: (p, n, ctx) => { const e = libGet(p.lib); if (!e) throw new Error(`${p.ref}: “${p.lib}” is not in the library${libSrc === "none" ? " — load your parts library pack (File → Parts library pack…)" : ""}`); if (!ctx.models.has(e.name)) { const t = modelText(e); if (!t) throw new Error(`${p.ref}: the model of ${e.name} is still loading — run again in a moment.`); ctx.models.set(e.name, fixPoly(t)); }
+      // parts with a separate time-domain model (Coilcraft "impedance" model) use it for transient, DC and operating point
+      return `${xName(p)} ${n.join(" ")} ${e.tsub && !["ac", "noise"].includes(ctx.ana) ? e.tsub : e.subckt}`; } }
 };
 const NOEL = new Set(["gnd", "label", "vprobe", "dprobe", "note"]);
 // series source resistance: V between an internal node and n−, R from n+ to the internal node
@@ -1889,6 +1891,8 @@ const TILEART = {
   rfbjt: PDEF.Q.body({ v: { model: "2N3904" } }) + `<path class="body" d="M22-22c3-5 6 5 9 0" style="stroke-width:1.4"/>`,
   bead: `<path class="body" d="M-36 0H-16M16 0H36"/><rect class="body" x="-16" y="-8" width="32" height="16" rx="2"/><path class="body" d="M-8-8v16M8-8v16" style="stroke-width:1.3"/>`,
   vref: `<path class="body" d="M-30-18H30V18H-30ZM-40 0H-30M30 0H40"/><text x="0" y="5" text-anchor="middle" style="font:600 13px sans-serif;fill:currentColor">REF</text>`,
+  rfcap: `<g transform="scale(1.1)">${PDEF.C.body()}</g><text x="0" y="27" text-anchor="middle" style="font-size:9px" class="fillbody">C0G · X7R</text>`,
+  rfind: `<g transform="scale(1.1)">${PDEF.L.body()}</g><text x="0" y="24" text-anchor="middle" style="font-size:9px" class="fillbody">RF · ferrite</text>`,
   njf: '', pjf: '', block: `<path class="body" d="M-20-20H20V20H-20ZM-30-10H-20M-30 10H-20M20-10H30M20 10H30"/>`
 };
 const BASIC = [["R", "Resistor", "RES · value, tolerance"], ["C", "Capacitor", "CAP · value, tolerance"], ["L", "Inductor", "IND · value, tolerance"], ["VDC", "DC voltage source", "SOURCE · DC"], ["VAC", "AC / signal source", "SOURCE · sine, square, pulse, AM, FM, PWL…"], ["I", "Current source", "SOURCE · DC + AC current"], ["gnd", "Ground", "node 0"], ["label", "Net label", "named connection"]];
@@ -1916,7 +1920,7 @@ function catalog() {
     { id: "block", name: "User blocks", items: [] }
   ];
   const by = Object.fromEntries(cats.map(c => [c.id, c]));
-  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? "rfind" : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), place: () => setTool("place:lib:" + e.name) }));
+  allLib().forEach(e => (by[e.cat && by[e.cat] ? e.cat : e.kind === "opamp" ? "opamp" : e.kind === "fda" ? "fda" : e.kind === "comp" ? "comp" : e.kind === "amp" ? "rfamp" : e.kind === "bead" ? "bead" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? "rfind" : "block"]).items.push({ n: e.name, s: e.desc || "subcircuit", f: e.maker || (e.source === "user upload" ? "user" : ""), k: e.kw || "", place: () => setTool("place:lib:" + e.name) }));
   [...userDevs(), ...DEV.values()].forEach(e => { const id = e.d === "d" ? (DTYPE[e.t] || "d-gen") : e.d; by[id].items.push({ n: e.n, s: e.s || DEVNAME[e.d], f: e.f || "", place: () => setTool("place:" + devType(e.d), { v: { model: e.n } }) }); });
   cats.forEach(c => { if (!["passive", "sources", "probes"].includes(c.id)) c.items.sort((a, b) => a.n.localeCompare(b.n, "en", { numeric: true })); c.items.forEach(i => { i.cat = c.name; i.cid = c.id; }); });
   return cats.filter(c => c.items.length || c.id !== "block");
@@ -1924,7 +1928,7 @@ function catalog() {
 // ---------------- smart part search: every word must match (word, prefix, substring or letters in order), ranked
 const CATTAGS = {
   passive: "passive", sources: "source generator kaynak", probes: "probe prob",
-  bead: "ferrite bead ferrit emi filter", opamp: "opamp operational amplifier amp", "opamp-hs": "opamp operational amplifier amp high speed fast hizli", fda: "fda fully differential amplifier adc driver amp",
+  bead: "ferrite bead ferrit emi filter", rfcap: "capacitor kapasitor kondansator cap mlcc ceramic seramik rf", rfind: "inductor bobin endüktans coil rf chip", opamp: "opamp operational amplifier amp", "opamp-hs": "opamp operational amplifier amp high speed fast hizli", fda: "fda fully differential amplifier adc driver amp",
   comp: "comparator karsilastirici", rfamp: "rf mmic amplifier amp lna gain block", rfbjt: "rf transistor transistor bjt bipolar", vref: "voltage reference vref referans",
   njf: "nchannel jfet fet transistor transistor", pjf: "pchannel jfet fet transistor transistor", npn: "npn bjt bipolar transistor transistor", pnp: "pnp bjt bipolar transistor transistor",
   nmos: "nchannel nmos nfet mosfet mos fet transistor transistor", pmos: "pchannel pmos pfet mosfet mos fet transistor transistor",
@@ -1945,7 +1949,7 @@ function smartSearch(items, q) {
   const compact = normQ(q).replace(/ /g, "");
   const scored = [];
   for (const it of items) {
-    if (!it._h) { it._h = normQ(`${it.n} ${it.s} ${it.f} ${it.cat} ${CATTAGS[it.cid] || ""} ${ITEMTAGS[it.n] || ""}`); it._w = it._h.split(" "); it._n = normQ(it.n).replace(/ /g, ""); }
+    if (!it._h) { it._h = normQ(`${it.n} ${it.s} ${it.f} ${it.cat} ${it.k || ""} ${CATTAGS[it.cid] || ""} ${ITEMTAGS[it.n] || ""}`); it._w = it._h.split(" "); it._n = normQ(it.n).replace(/ /g, ""); }
     let sc = 0, all = true, any = 0;
     for (const t of toks) {
       let b = 0;
@@ -3406,5 +3410,5 @@ async function boot() {
   window.addEventListener("resize", () => { if (isShown("sch")) render(); });
 }
 boot();
-window.__spicelab = { get DEV() { return DEV; }, get doc() { return doc; }, get view() { return view; }, RES, VS, toS: (x, y) => { const r = svg.getBoundingClientRect(); return [r.left + view.tx + view.s * x, r.top + view.ty + view.s * y]; }, buildNetlist, runGraphs, showTab, gById, traceMap, nets, fixPoly, changed, setTool, get sel() { return sel; }, get segSel() { return segSel; }, useDoc, newGraph, unconnected, parseEng, FROZEN, get circuitRev() { return circuitRev; }, textLayout, uploadDialog, fixLayout, renderWork, get tool() { return tool; }, get ghost() { return ghost; } };
+window.__spicelab = { libCount, partsBrowser, packDialog, get DEV() { return DEV; }, get doc() { return doc; }, get view() { return view; }, RES, VS, toS: (x, y) => { const r = svg.getBoundingClientRect(); return [r.left + view.tx + view.s * x, r.top + view.ty + view.s * y]; }, buildNetlist, runGraphs, showTab, gById, traceMap, nets, fixPoly, changed, setTool, get sel() { return sel; }, get segSel() { return segSel; }, useDoc, newGraph, unconnected, parseEng, FROZEN, get circuitRev() { return circuitRev; }, textLayout, uploadDialog, fixLayout, renderWork, get tool() { return tool; }, get ghost() { return ghost; } };
 }

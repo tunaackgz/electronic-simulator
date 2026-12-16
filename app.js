@@ -376,6 +376,10 @@ const nid = () => "o" + Date.now().toString(36) + (uid++);
 // designator prefix: ferrite beads are FB, other library parts U
 // two-terminal library parts: ferrite beads and manufacturers' capacitors / inductors
 const isTwoT = k => k === "bead" || k === "cap" || k === "ind";
+// part numbers of manufacturer C / L / beads can be hidden, per part or for the whole schematic
+const pnShown = p => !p.hidepn && !(doc && doc.hidePN && p.hidepn !== false);
+const hasPN = p => p && p.t === "lib" && !!libVal(libGet(p.lib));
+function setPN(ids, show) { snap(); doc.parts.forEach(p => { if (ids.includes(p.id) && hasPN(p)) { if (show) { if (doc.hidePN) p.hidepn = false; else delete p.hidepn; } else p.hidepn = true; } }); changed(); }
 function libVal(e) {
   if (!e || !isTwoT(e.kind)) return "";
   if (e.val) return e.val;
@@ -956,7 +960,7 @@ function textLayout(p) {
   else if (lk === "block") out.push(R(b[0] + 10, b[1] - 17, "start"), V(b[0] + 10, b[1] - 4, "start"));
   else if (p.t === "opamp" || (p.t === "lib" && !isTwoT(lk))) out.push(R(b[2] + 4, b[3] - 14, "start"), V(b[2] + 4, b[3] - 1, "start"));
   else if (p.t === "lib" && libVal(libGet(p.lib))) {   // manufacturer C / L / bead: reference and value, part number in small type
-    const pv = libVal(libGet(p.lib)), PV = (x, y, a) => ({ k: "pv", s: pv, x, y, a, px: 11, wt: 600, cls: "val" }), PN = (x, y, a) => ({ k: "val", s: val, x, y, a, px: 9, wt: 400, cls: "ref", st: "font-size:9px" });
+    const pv = libVal(libGet(p.lib)), PV = (x, y, a) => ({ k: "pv", s: pv, x, y, a, px: 11, wt: 600, cls: "val" }), PN = (x, y, a) => ({ k: "val", s: pnShown(p) ? val : "", x, y, a, px: 9, wt: 400, cls: "ref", st: "font-size:9px" });
     if (b[2] - b[0] > b[3] - b[1]) { const wr = twidth(ref, 10.5), wv = twidth(pv, 11, 600), x0 = (b[0] + b[2]) / 2 - (wr + 4 + wv) / 2; out.push(R(x0, b[1] - 5, "start"), PV(x0 + wr + 4, b[1] - 5, "start"), PN((b[0] + b[2]) / 2, b[3] + 10, "middle")); }
     else { const yc = (b[1] + b[3]) / 2; out.push(R(b[2] + 5, yc - 8, "start"), PV(b[2] + 5, yc + 5, "start"), PN(b[2] + 5, yc + 16, "start")); }
   }
@@ -1127,7 +1131,7 @@ const HINTS = {
   place: "Place: click · Space or right-click: rotate · X: mirror · Esc: done",
   paste: "Paste: click to drop · Esc: cancel"
 };
-const GRAPH_HINT = "Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Double-click a marker: move to X / Y";
+const GRAPH_HINT = "Middle-drag: pan · Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Double-click a marker: move to X / Y";
 const setHint = () => { const id = focusedId(), gp = id && id !== "sch" && gById(id); hintEl.textContent = gp ? (VS[id] && VS[id].placing ? hintEl.textContent : GRAPH_HINT) : HINTS[tool.startsWith("place") ? "place" : tool] || ""; };
 let lastPwr = "5";
 // ================================================================ change part (Altium style)
@@ -1147,7 +1151,7 @@ function replaceWith(ids, t, opts) {
   ids.forEach(id => {
     const i = doc.parts.findIndex(q => q.id === id); if (i < 0) return; const o = doc.parts[i];
     const np = mkPart(ty, o.x, o.y, ty === "lib" ? { lib: ln, ref: o.ref } : { ref: o.ref, ...(opts.v ? { v: opts.v } : {}) });
-    Object.assign(np, { id: o.id, rot: o.rot, mir: o.mir }); if (o.off && canOff(np)) np.off = true;
+    Object.assign(np, { id: o.id, rot: o.rot, mir: o.mir }); if (o.off && canOff(np)) np.off = true; if (o.hidepn !== undefined) np.hidepn = o.hidepn;
     if (refPre(np) !== refPre(o)) np.ref = PDEF[np.t].pre ? nextRef(refPre(np), [np]) : "";
     const pk = q => pinsW(q).map(v => K(v.x, v.y)).sort().join(" ");
     if (pk(o) !== pk(np)) moved.push(np.ref || ln || ty);
@@ -1616,12 +1620,15 @@ function ctxMenu(r) {
   const tx = textAt(r.wx, r.wy);
   const p = tx ? tx.p : hitPart(r.wx, r.wy), hs = p ? null : hitSeg(r.wx, r.wy), w = hs ? hs.w : null;
   if (w && !sel.has(w.id)) { sel.clear(); segSel = { wid: w.id, k: hs.k }; render(); openMenu({ x: r.cx, y: r.cy }, [{ head: "Wire segment" }, { label: "Select the whole net", sub: "Tab", act: selectNet }, { label: "Delete segment", sub: "Del", act: delSel }]); return; }
-  if (!p && !w) { openMenu({ x: r.cx, y: r.cy }, [{ label: "Paste", sub: "Ctrl V", act: startPaste, dis: !clip }, { sep: 1 }, { label: "Fit to window", sub: "F", act: () => { fit(); render(); } }, { label: "Select all", sub: "Ctrl A", act: selectAll }]); return; }
+  if (!p && !w) { openMenu({ x: r.cx, y: r.cy }, [{ label: "Paste", sub: "Ctrl V", act: startPaste, dis: !clip }, { sep: 1 }, { label: "Fit to window", sub: "F", act: () => { fit(); render(); } }, { label: "Select all", sub: "Ctrl A", act: selectAll },
+    ...(doc.parts.some(hasPN) ? [{ sep: 1 }, { label: doc.hidePN ? "Show all part numbers (C, L, beads)" : "Hide all part numbers (C, L, beads)", act: () => { snap(); doc.hidePN = !doc.hidePN; doc.parts.forEach(q => delete q.hidepn); changed(); } }] : [])]); return; }
   const id = (p || w).id; if (!sel.has(id)) { sel = new Set([id]); render(); }
   const items = [];
   if (p) items.push({ label: "Properties…", sub: "double-click", act: () => propsDialog(p) });
   const reps = doc.parts.filter(q => sel.has(q.id) && canChange(q));
   if (reps.length) items.push({ label: reps.length > 1 ? `Change ${reps.length} parts…` : "Change part…", act: () => changePart(reps.map(q => q.id)) });
+  const pns = doc.parts.filter(q => sel.has(q.id) && hasPN(q));
+  if (pns.length) { const anyShown = pns.some(pnShown); items.push({ label: anyShown ? "Hide part number" : "Show part number", act: () => setPN(pns.map(q => q.id), !anyShown) }); }
   if (p) items.push({ sep: 1 });
   const offs = doc.parts.filter(q => sel.has(q.id) && canOff(q));
   if (offs.length) { const dis = offs.some(q => !q.off); items.push({ label: dis ? "Disable (leave out of the simulation)" : "Enable", sub: "E", act: () => toggleOff() }, { sep: 1 }); }
@@ -1785,7 +1792,7 @@ function propsDialog(p) {
     `<fieldset class="fs"><legend>Source impedance</legend>${row("Internal resistance Rs (Ω)", "v.rs", tmp.rs ?? "0", "0 = ideal; 50 for an RF generator")}<div class="note">Rs sits in series with the source in every analysis. For a 50 Ω port with S-parameters use the Port symbol.</div></fieldset>`;
   if (p.t === "lib") {
     const e = libGet(p.lib);
-    body = nameRow + (e && libVal(e) ? `<div class="row"><label>Value</label><input value="${esc(libVal(e))}" readonly disabled title="Set by the part number — pick another part to change it"></div>` : "") + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
+    body = nameRow + (e && libVal(e) ? `<div class="row"><label>Value</label><input value="${esc(libVal(e))}" readonly disabled title="Set by the part number — pick another part to change it"></div><label class="chk" style="display:flex;gap:6px;align-items:center;margin:2px 0 8px"><input type="checkbox" id="pnShow"${pnShown(p) ? " checked" : ""}> Show the part number on the schematic</label>` : "") + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
   }
   openDlg({ title, body, buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([p.id]); delSel(); } }, ...(canChange(p) ? [{ label: "Change part…", act: () => { setTimeout(() => changePart([p.id])); } }] : []), { label: "Cancel" }, { label: "OK", cls: "pri", act: () => applyProps(p, tmp) }] });
   if (p.t === "VAC") { drawSigFields(tmp); dlg.querySelector("[data-k='v.sig']").addEventListener("change", e => { readInto(tmp); tmp.sig = e.target.value; drawSigFields(tmp); }); $(".bd", dlg).addEventListener("input", () => { readInto(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); }); }
@@ -1798,6 +1805,7 @@ function drawSigFields(tmp) {
   $("#sigprev", dlg).innerHTML = wavePreview(tmp);
 }
 function applyProps(p, tmp) {
+  const pnc = $("#pnShow", dlg), pnWant = pnc ? pnc.checked : null;
   const k = readK();
   if (k.ref !== undefined) {
     const r = k.ref.trim().replace(/\s+/g, "_");
@@ -1806,6 +1814,7 @@ function applyProps(p, tmp) {
   }
   if (p.t === "port") { const n = parseInt(k["v.num"]) || 1; if (doc.parts.some(q => q !== p && q.t === "port" && parseInt(q.v.num) === n)) { toast(`Port ${n} already exists.`, true); return false; } p.ref = "PORT" + n; k["v.num"] = String(n); }
   snap();
+  if (pnWant !== null && pnWant !== pnShown(p)) { if (pnWant) { if (doc.hidePN) p.hidepn = false; else delete p.hidepn; } else p.hidepn = true; }
   if (k.ref !== undefined) { const old = p.ref; p.ref = k.ref.trim().replace(/\s+/g, "_"); doc.graphs.forEach(g => { if (g.set && g.set.src === old) g.set.src = p.ref; }); }
   Object.entries(k).forEach(([key, v]) => {
     if (!key.startsWith("v.")) return; const kk = key.slice(2);
@@ -2706,11 +2715,18 @@ const paneKey = pn => pn.key + "|" + (pn.pid || (pn.pids || []).join(","));
 function bindPlot(el, id) {
   const cv = el.querySelector("canvas"); let pd = null;
   cv.addEventListener("contextmenu", e => e.preventDefault());
-  cv.title = "Left: hold to read the trace value · Right-drag: zoom box · Right-click: fit · Wheel: zoom X · Double-click: fit";
+  cv.title = "Left: hold to read the trace value · Middle-drag: pan · Right-drag: zoom box · Right-click: fit · Wheel: zoom X · Double-click: fit";
+  cv.addEventListener("mousedown", e => { if (e.button === 1) e.preventDefault(); });   // no browser autoscroll on the middle button
+  cv.addEventListener("auxclick", e => { if (e.button === 1) e.preventDefault(); });
   cv.addEventListener("pointercancel", () => { const st = VS[id]; pd = null; if (st && (st.peek || st.sel2)) { st.peek = null; st.sel2 = null; drawGraph(id); } });
   cv.addEventListener("pointerdown", e => {
     const g = gById(id), st = VS[id]; if (!st || !st.geom) return;
     const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, gm = st.geom;
+    if (e.button === 1) {   // middle: drag to pan — X for all panes, Y for the pane under the mouse
+      e.preventDefault(); if (!st.pview) return; const pn = paneOfY(gm, y);
+      cv.setPointerCapture(e.pointerId); cv.style.cursor = "grabbing";
+      pd = { pan: true, x, y, pv: { ...st.pview }, pn: pn ? { pk: pn.pk, lo: pn.lo, hi: pn.hi, h: pn.y1 - pn.y0 } : null }; return;
+    }
     if (e.button === 2) {   // right: marker menu on a marker; elsewhere drag a box to zoom, or click to fit
       const ht = hitTag(g, st, x, y), cur = ht ? ht.cur : hitCursor(g, st, x, y);
       if (cur) { st.selCur = cur.id; drawGraph(id); cursorMenu(g, cur, e.clientX, e.clientY); return; }
@@ -2742,12 +2758,20 @@ function bindPlot(el, id) {
     const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top, gm = st.geom;
     if (pd && pd.tag) { pd.tag.to = [Math.round(pd.ox + x - pd.x), Math.round(pd.oy + y - pd.y)]; pd.moved = true; drawGraph(id); return; }
     if (!pd) { const cur = hitCursor(g, st, x, y); cv.style.cursor = st.placing ? "copy" : hitTag(g, st, x, y) ? "move" : cur ? (cur.t === "h" ? "ns-resize" : "ew-resize") : "crosshair"; return; }
+    if (pd.pan) {
+      const w = gm.W - gm.R - gm.L, fx = (x - pd.x) / w, a = pd.pv.x0, b = pd.pv.x1;
+      if (gm.logx) { const la = Math.log10(a), lb = Math.log10(b); let d = -fx * (lb - la); d = Math.max(Math.log10(gm.X0) - la, Math.min(Math.log10(gm.X1) - lb, d)); st.pview = { x0: 10 ** (la + d), x1: 10 ** (lb + d) }; }
+      else { let d = -fx * (b - a); d = Math.max(gm.X0 - a, Math.min(gm.X1 - b, d)); st.pview = { x0: a + d, x1: b + d }; }
+      if (pd.pn && pd.pn.pk) { const dy = (y - pd.y) / pd.pn.h * (pd.pn.hi - pd.pn.lo); (st.yv ||= {})[pd.pn.pk] = [pd.pn.lo + dy, pd.pn.hi + dy]; }
+      drawGraph(id); return;
+    }
     if (pd.cur) { const cu = pd.cur; if (cu.t === "h") { const pn = paneFor(gm, cu.key, cu.pp); cu.y = pn.iy(Math.max(pn.y0, Math.min(pn.y1, y))); } else cu.x = gm.ix(Math.max(gm.L, Math.min(gm.W - gm.R, x))); pd.moved = true; drawGraph(id); return; }
     if (pd.peek) { if (st.peek) { st.peek.x = Math.max(gm.L, Math.min(gm.W - gm.R, x)); drawGraph(id); } return; }
     if (pd.zoom && (Math.abs(x - pd.x) > 4 || Math.abs(y - pd.y) > 4 || st.sel2)) { st.sel2 = { a: pd.x, b: x, ya: pd.y, yb: y, pi: pd.pi }; drawGraph(id); }
   });
   cv.addEventListener("pointerup", () => {
     const st = VS[id]; if (!pd || !st || !st.geom) { pd = null; return; } const gm = st.geom, d = pd; pd = null;
+    if (d.pan) { cv.style.cursor = "crosshair"; return; }
     if (d.cur || d.tag) { if (d.moved) persist(); return; }
     if (d.peek) { st.peek = null; drawGraph(id); return; }
     if (d.zoom && !st.sel2) { fitGraph(id); return; }   // right click without dragging: fit

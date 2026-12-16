@@ -803,7 +803,7 @@ function traceMap(g) {
   g.probes.forEach(id => {
     const p = doc.parts.find(q => q.id === id); if (!p) return;
     if (p.t === "vprobe") { const n = nt.nameOf(nt.rootOfPin(p.id, 0)); if (n === "0") { warn.push(`${p.ref} sits on ground (0 V).`); return; } map.push({ pid: id, label: p.ref, v: `v(${n.toLowerCase()})`, u: "V" }); }
-    else if (p.t === "dprobe") { const v = probeV(p, nt); if (v === "v(0)" || nt.rootOfPin(p.id, 0) === nt.rootOfPin(p.id, 1)) { warn.push(`${p.ref}: both tips are on the same net (0 V).`); return; } map.push({ pid: id, label: `${p.ref} (+ − −)`, v, u: "V" }); }
+    else if (p.t === "dprobe") { const v = probeV(p, nt); if (v === "v(0)" || nt.rootOfPin(p.id, 0) === nt.rootOfPin(p.id, 1)) { warn.push(`${p.ref}: both tips are on the same net (0 V).`); return; } map.push({ pid: id, label: p.ref, v, u: "V" }); }
     else map.push({ pid: id, label: p.ref, v: `i(viprb_${spName(p, "A").toLowerCase()})`, u: "A" });
   });
   if (g.ana === "ac") { const ports = portList(); (g.sp || []).forEach(sp => { const m = /^S(\d)(\d)$/.exec(sp); if (!m) return; const pi = ports.find(p => +p.v.num === +m[1]), pj = ports.find(p => +p.v.num === +m[2]); if (!pi || !pj) { warn.push(`${sp}: port ${pi ? m[2] : m[1]} is not on the schematic.`); return; }
@@ -1782,6 +1782,7 @@ function propsDialog(p) {
   if (p.t === "opamp") body = nameRow + row("DC gain (V/V)", "v.a0", p.v.a0, "100k") + row("Gain-bandwidth", "v.gbw", p.v.gbw, "100M") + `<div class="note">Single-pole ideal model; no output or supply limits.</div>`;
   if (p.t === "vprobe") body = nameRow + `<div class="note">Measures the voltage of its net to ground. Pick which probes to plot when you add an analysis. Drag the label box to move it; Space resets its direction.</div>`;
   if (p.t === "iprobe") body = nameRow + `<div class="note">A 0 V measurement source in series; measures the current flowing from + to −.</div>`;
+  if (p.t === "dprobe") body = nameRow + `<div class="note">Measures v(+) − v(−) between the two nets its pins are wired to. It draws no current. Pick it like any probe when you add an analysis; it can also be the gain reference in AC and the output in noise and large-signal analyses.</div>`;
   if (p.t === "gnd") body = `<div class="note">Ground node (0).</div>`;
   if (["D", "Q", "M", "J"].includes(p.t)) {
     const kinds = { D: ["d"], Q: ["npn", "pnp"], M: ["nmos", "pmos"], J: ["njf", "pjf"] }[p.t], opts = [];
@@ -1859,8 +1860,8 @@ function simMenu(anchor) {
 }
 function probeList(g) {
   const ps = doc.parts.filter(isProbe), nt = nets();
-  if (!ps.length) return `<div class="note">There are no probes on the schematic. Use the <b style="color:var(--prb)">voltage probe</b> or <b style="color:var(--prb)">current probe</b> on the toolbar to mark the points you want to measure.</div><button class="btn" data-act="placeprobe">Place a probe</button>`;
-  return ps.map(p => `<label class="chk"><input type="checkbox" data-probe="${p.id}"${g.probes.includes(p.id) ? " checked" : ""}><span class="tag">${esc(p.ref)}</span>${p.t === "vprobe" ? "voltage" : "current"}<small>${p.t === "vprobe" ? "v(" + esc(nt.nameOf(nt.rootOfPin(p.id, 0))) + ")" : "series"}</small></label>`).join("");
+  if (!ps.length) return `<div class="note">There are no probes on the schematic. Use the <b style="color:var(--prb)">voltage probe</b> or <b style="color:var(--prb)">current probe</b> or <b style="color:var(--prb)">differential probe</b> on the toolbar to mark the points you want to measure.</div><button class="btn" data-act="placeprobe">Place a probe</button>`;
+  return ps.map(p => `<label class="chk"><input type="checkbox" data-probe="${p.id}"${g.probes.includes(p.id) ? " checked" : ""}><span class="tag">${esc(p.ref)}</span>${p.t === "vprobe" ? "voltage" : p.t === "dprobe" ? "differential" : "current"}<small>${p.t === "vprobe" ? "v(" + esc(nt.nameOf(nt.rootOfPin(p.id, 0))) + ")" : p.t === "dprobe" ? `v(${esc(nt.nameOf(nt.rootOfPin(p.id, 0)))}) − v(${esc(nt.nameOf(nt.rootOfPin(p.id, 1)))})` : "series"}</small></label>`).join("");
 }
 function simDialog(g, isNew) {
   if (!g) return;

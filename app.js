@@ -1130,7 +1130,35 @@ const HINTS = {
 const GRAPH_HINT = "Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Double-click a marker: move to X / Y";
 const setHint = () => { const id = focusedId(), gp = id && id !== "sch" && gById(id); hintEl.textContent = gp ? (VS[id] && VS[id].placing ? hintEl.textContent : GRAPH_HINT) : HINTS[tool.startsWith("place") ? "place" : tool] || ""; };
 let lastPwr = "5";
+// ================================================================ change part (Altium style)
+// Right-click → Change part… opens the library; the picked part takes the place of the selected ones: same position,
+// rotation, mirroring, reference (when the prefix fits) and wiring.
+const canChange = p => p && !["note", "label", "gnd", "vprobe", "dprobe", "iprobe"].includes(p.t);
+let replaceIds = null;
+function changePart(ids) {
+  const p = doc.parts.find(q => q.id === ids[0]); if (!p) return;
+  const e = p.t === "lib" ? libGet(p.lib) : null;
+  const start = e ? (isTwoT(e.kind) ? (e.cat === "pwrind" ? "pwrind" : e.kind === "cap" ? "rfcap" : e.kind === "ind" ? "rfind" : "bead") : null) : p.t === "C" ? "rfcap" : p.t === "L" ? "rfind" : null;
+  partsBrowser("", { ids, start, what: ids.length > 1 ? `${ids.length} parts` : p.ref || (e ? e.name : PDEF[p.t].name) });
+}
+function replaceWith(ids, t, opts) {
+  const [, ty, ln] = t.split(":"); if (!PDEF[ty] || ["note", "label", "gnd", "vprobe", "dprobe", "iprobe", "pwr", "eqn"].includes(ty)) { toast("That can't replace a part — pick a component.", true); return; }
+  snap(); let n = 0; const moved = [];
+  ids.forEach(id => {
+    const i = doc.parts.findIndex(q => q.id === id); if (i < 0) return; const o = doc.parts[i];
+    const np = mkPart(ty, o.x, o.y, ty === "lib" ? { lib: ln, ref: o.ref } : { ref: o.ref, ...(opts.v ? { v: opts.v } : {}) });
+    Object.assign(np, { id: o.id, rot: o.rot, mir: o.mir }); if (o.off && canOff(np)) np.off = true;
+    if (refPre(np) !== refPre(o)) np.ref = PDEF[np.t].pre ? nextRef(refPre(np), [np]) : "";
+    const pk = q => pinsW(q).map(v => K(v.x, v.y)).sort().join(" ");
+    if (pk(o) !== pk(np)) moved.push(np.ref || ln || ty);
+    doc.parts[i] = np; n++;
+  });
+  sel = new Set(ids); segSel = null; changed();
+  const name = ty === "lib" ? ln : PDEF[ty].name;
+  toast(moved.length ? `Changed to ${name}. Its pins sit differently from the old part — check the wiring of ${moved.join(", ")}.` : `Changed ${n} part${n === 1 ? "" : "s"} to ${name}.`, !!moved.length);
+}
 function setTool(t, opts = {}) {
+  if (replaceIds && t.startsWith("place:")) { const ids = replaceIds; replaceIds = null; replaceWith(ids, t, opts); return; }
   tool = t; draft = null; ghost = null; hot = null; if (t !== "paste") pasteG = null;
   if (t.startsWith("place:") || t === "paste" || t === "wire") { if (!isShown("sch")) showTab("sch"); }
   if (t.startsWith("place:")) {
@@ -1591,7 +1619,10 @@ function ctxMenu(r) {
   if (!p && !w) { openMenu({ x: r.cx, y: r.cy }, [{ label: "Paste", sub: "Ctrl V", act: startPaste, dis: !clip }, { sep: 1 }, { label: "Fit to window", sub: "F", act: () => { fit(); render(); } }, { label: "Select all", sub: "Ctrl A", act: selectAll }]); return; }
   const id = (p || w).id; if (!sel.has(id)) { sel = new Set([id]); render(); }
   const items = [];
-  if (p) items.push({ label: "Properties…", sub: "double-click", act: () => propsDialog(p) }, { sep: 1 });
+  if (p) items.push({ label: "Properties…", sub: "double-click", act: () => propsDialog(p) });
+  const reps = doc.parts.filter(q => sel.has(q.id) && canChange(q));
+  if (reps.length) items.push({ label: reps.length > 1 ? `Change ${reps.length} parts…` : "Change part…", act: () => changePart(reps.map(q => q.id)) });
+  if (p) items.push({ sep: 1 });
   const offs = doc.parts.filter(q => sel.has(q.id) && canOff(q));
   if (offs.length) { const dis = offs.some(q => !q.off); items.push({ label: dis ? "Disable (leave out of the simulation)" : "Enable", sub: "E", act: () => toggleOff() }, { sep: 1 }); }
   items.push({ label: "Cut", sub: "Ctrl X", act: () => copySel(true) }, { label: "Copy", sub: "Ctrl C", act: () => copySel(false) }, { label: "Paste", sub: "Ctrl V", act: startPaste, dis: !clip }, { label: "Duplicate", sub: "Ctrl D", act: duplicate }, { sep: 1 },
@@ -1756,7 +1787,7 @@ function propsDialog(p) {
     const e = libGet(p.lib);
     body = nameRow + (e && libVal(e) ? `<div class="row"><label>Value</label><input value="${esc(libVal(e))}" readonly disabled title="Set by the part number — pick another part to change it"></div>` : "") + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
   }
-  openDlg({ title, body, buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([p.id]); delSel(); } }, { label: "Cancel" }, { label: "OK", cls: "pri", act: () => applyProps(p, tmp) }] });
+  openDlg({ title, body, buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([p.id]); delSel(); } }, ...(canChange(p) ? [{ label: "Change part…", act: () => { setTimeout(() => changePart([p.id])); } }] : []), { label: "Cancel" }, { label: "OK", cls: "pri", act: () => applyProps(p, tmp) }] });
   if (p.t === "VAC") { drawSigFields(tmp); dlg.querySelector("[data-k='v.sig']").addEventListener("change", e => { readInto(tmp); tmp.sig = e.target.value; drawSigFields(tmp); }); $(".bd", dlg).addEventListener("input", () => { readInto(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); }); }
   if (["D", "Q", "M", "J"].includes(p.t)) { const inp = dlg.querySelector("[data-k='v.model']"), upd = () => { const e = devGet(inp.value); $("#devinfo", dlg).innerHTML = e ? `<div class="note"><b>${esc(e.s || DEVNAME[e.d])}</b>${e.f ? " · " + esc(e.f) : ""}</div><details class="more"><summary>Model line</summary><pre style="font-size:11px;margin-top:6px">${esc(e.m)}</pre></details>` : `<div class="note err">“${esc(inp.value)}” not found.</div>`; }; upd(); inp.addEventListener("input", upd); }
 }
@@ -1982,9 +2013,10 @@ function smartSearch(items, q) {
   return pool.map(x => x.it);
 }
 let pb = null;
-function partsBrowser(q = "") {
-  pb = { cats: catalog(), view: q ? "search" : "home", cat: null, q, list: [], shown: 0 };
-  openDlg({ title: "Parts library", wide: true, body: `<div class="pbtop"><input class="inp" id="pbQ" placeholder="Search part number, type or maker: BC547, 2N7002, schottky, Analog Devices…" value="${esc(q)}" autocomplete="off" spellcheck="false"><button class="btn" id="pbAll">All parts A–Z</button></div><div id="pbBody"></div>`, buttons: [{ label: "Upload a model file…", act: () => { uploadDialog(($("#pbQ", dlg) || {}).value || ""); return false; } }, { label: "Close", cls: "pri" }] });
+function partsBrowser(q = "", rep = null) {
+  replaceIds = null;
+  pb = { cats: catalog(), view: q ? "search" : rep && rep.start ? "cat" : "home", cat: rep && rep.start || null, q, list: [], shown: 0, replace: rep && rep.ids };
+  openDlg({ title: rep ? `Change part — ${rep.what}: pick the replacement` : "Parts library", wide: true, body: `<div class="pbtop"><input class="inp" id="pbQ" placeholder="Search part number, type or maker: BC547, 2N7002, schottky, Analog Devices…" value="${esc(q)}" autocomplete="off" spellcheck="false"><button class="btn" id="pbAll">All parts A–Z</button></div><div id="pbBody"></div>`, buttons: [{ label: "Upload a model file…", act: () => { uploadDialog(($("#pbQ", dlg) || {}).value || ""); return false; } }, { label: "Close", cls: "pri" }] });
   const inp = $("#pbQ", dlg);
   inp.addEventListener("input", () => { pb.q = inp.value; pb.view = inp.value.trim() ? "search" : pb.cat ? "cat" : "home"; drawPB(); });
   $("#pbAll", dlg).addEventListener("click", () => { inp.value = ""; pb.q = ""; pb.view = "all"; drawPB(); });
@@ -1992,7 +2024,7 @@ function partsBrowser(q = "") {
   body.addEventListener("click", e => {
     const t = e.target.closest("[data-cat]"); if (t) { pb.cat = t.dataset.cat; pb.view = "cat"; drawPB(); dlg.querySelector(".bd").scrollTop = 0; return; }
     if (e.target.closest("[data-home]")) { pb.cat = null; pb.view = "home"; inp.value = ""; pb.q = ""; drawPB(); return; }
-    const it = e.target.closest("[data-it]"); if (it) { const item = pb.list[+it.dataset.it]; closeDlg(); item.place(); toast(`${item.n}: click on the schematic to place it.`); return; }
+    const it = e.target.closest("[data-it]"); if (it) { const item = pb.list[+it.dataset.it]; const r = pb.replace; closeDlg(); if (r) { replaceIds = r; item.place(); replaceIds = null; return; } item.place(); toast(`${item.n}: click on the schematic to place it.`); return; }
     const a = e.target.closest("[data-ask]"); if (a) copyText(a.dataset.ask, "Copied — paste it into your Claude chat.");
     const u = e.target.closest("[data-upload]"); if (u) uploadDialog(u.dataset.upload);
   });

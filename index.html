@@ -20,7 +20,7 @@
 --line:light-dark(#dfe3e9,#272d37);--line2:light-dark(#c9ced7,#353c48);
 --paper:light-dark(#ffffff,#0b0d11);--dot:light-dark(#d3d8e0,#232831);
 --wire:light-dark(#1d4fd8,#6ea2ff);--selc:light-dark(#e2470b,#ff7a3d);--selbg:light-dark(#fff0e8,#3a2216);--part:light-dark(#14171c,#dfe4ec);--acc:light-dark(#2459e0,#6aa1ff);
---accbg:light-dark(#e8eefc,#1b2742);--prb:light-dark(#c2410c,#fb923c);--prbbg:light-dark(#fff1e8,#2a1a10);
+--accbg:light-dark(#e8eefc,#1b2742);--prb:light-dark(#c2410c,#fb923c);--pwr:light-dark(#c8102e,#f87171);--prbbg:light-dark(#fff1e8,#2a1a10);
 --ok:light-dark(#12804a,#3ccf86);--bad:light-dark(#c62828,#ff6b6b);--warn:light-dark(#a15c00,#f0a83a);
 --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;--mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
@@ -83,7 +83,7 @@ button{cursor:pointer}
     <button class="tb" data-tool="place:gnd" title="Ground"><svg width="20" height="20" viewBox="-10 -4 20 20"><path d="M0-3v7M-8 4h16M-5 8h10M-2 12h4" stroke="currentColor" stroke-width="1.6"/></svg></button>
     <button class="tb" data-tool="place:port" title="Port: AC source / termination with impedance (S-parameters)"><svg width="24" height="20" viewBox="0 0 26 20"><path d="M2 4h10l5 6-5 6H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M17 10h7" stroke="currentColor" stroke-width="1.6"/><text x="7" y="13.5" text-anchor="middle" font-size="8" font-weight="700" fill="currentColor">P</text></svg></button>
     <button class="tb" data-tool="place:label" title="Net label"><svg width="22" height="18" viewBox="0 0 24 20"><path d="M2 10h4l4-6h12v12H10l-4-6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg></button>
-    <button class="tb" data-tool="place:pwr" title="DC power port: feeds a pin or net with a DC voltage (VCC, +5V…) — no source needed"><svg width="20" height="20" viewBox="-10 -10 20 20"><path d="M0 8V-2M-7-2h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M-3-6h6M0-9v6" stroke="currentColor" stroke-width="1.3"/></svg></button>
+    <button class="tb" style="color:var(--pwr)" data-tool="place:pwr" title="DC power port: feeds a pin or net with a DC voltage (VCC, +5V…) — no source needed"><svg width="20" height="20" viewBox="-10 -10 20 20"><path d="M0 8V-2M-7-2h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M-3-6h6M0-9v6" stroke="currentColor" stroke-width="1.3"/></svg></button>
   </div>
   <div class="sep"></div>
   <div class="grp">
@@ -174,8 +174,8 @@ button{cursor:pointer}
 #sch .pn{font-size:8.5px;fill:var(--mut)}
 #sch .lbl rect{fill:var(--panel2);stroke:var(--wire);stroke-width:1}
 #sch .lbl text{font-size:11px;fill:var(--wire);font-weight:600}
-#sch .lbl.pwr rect{fill:transparent;stroke:none}#sch .lbl.pwr .pbar{stroke:var(--wire);stroke-width:2.6;stroke-linecap:round;fill:none}#sch .lbl.pwr text{font-weight:700}
-#sch .lbl.pwr.sel rect{fill:transparent;stroke:none}#sch .lbl.pwr.sel .pbar,#sch .lbl.pwr.sel .wire{stroke:var(--selc)}
+#sch .lbl.pwr rect{fill:transparent;stroke:none}#sch .lbl.pwr .pbar{stroke:var(--pwr);stroke-width:2.6;stroke-linecap:round;fill:none}#sch .lbl.pwr .wire{stroke:var(--pwr)}#sch .lbl.pwr text{font-weight:700;fill:var(--pwr)}
+#sch .lbl.pwr.sel rect{fill:transparent;stroke:none}#sch .lbl.pwr.sel .pbar,#sch .lbl.pwr.sel .wire{stroke:var(--selc)}#sch .lbl.pwr.sel text{fill:var(--selc)}
 #sch .lbl.sel rect{stroke:var(--selc);fill:var(--selbg);stroke-width:1.8}#sch .lbl.sel text{fill:var(--selc)}
 #sch .vprb path{stroke:var(--prb);stroke-width:1.4;fill:none}
 #sch .vprb circle{fill:var(--prb)}

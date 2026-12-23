@@ -17,7 +17,7 @@ Designed by TunaBoy.
   voltage / current / differential probes, AWR-style equation blocks (variables as part values), enable/disable parts, undo
 - Analyses: operating point, DC sweep, transient, AC (with S-parameters at ports), noise (noise figure or density),
   large signal (P1dB, harmonics, AM-PM; output in dBm and/or volts),
-  spectrum (FFT in dBm / dBV / V)
+  spectrum (FFT in dBm / dBV / V; automatic or by FFT size and sampling rate, with windows)
 - Multi-tone source: any mix of sine, square, triangle, sawtooth, AM and FM tones, levels in V or dBm, mixer-output fill-in
 - Parameter sweep and Monte Carlo
 - Graphs in tabs or split windows, markers, box zoom, freeze/compare traces, PDF report

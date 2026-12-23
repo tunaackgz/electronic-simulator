@@ -163,6 +163,8 @@ function fixPoly(text) {
 
 // ================================================================ AC source signals
 const gx = v => String(+(+v).toPrecision(12));   // full precision: tone frequencies must stay exact multiples of each other
+// sawtooth: rise, fall (flyback) and flat-top time; flyback empty = 0.1 % of the period
+const sawT = (per, fb) => { const t = String(fb ?? "").trim() ? E(fb) : NaN; if (!(t > 0)) return [per * .998, per * .001, per * .001]; const f = Math.min(t, per * .98), top = per * 1e-4; return [per - f - top, f, top]; };
 const TD0 = "-1e-18";                            // AM / FM sources output 0 while time ≤ TD: a tiny negative delay makes t = 0 correct too
 const SIG = {
   none: { name: "None (DC + AC small signal only)", f: [["off", "DC value", "0"], ["acm", "AC amplitude", "1"]], sp: () => "", dc: v => v.off, amp: v => E(v.acm) },
@@ -174,9 +176,9 @@ const SIG = {
   pulse: { name: "Pulse", f: [["v1", "Initial level", "0"], ["v2", "Pulsed level", "1"], ["td", "Delay", "0"], ["tr", "Rise time", "1n"], ["tf", "Fall time", "1n"], ["pw", "Pulse width", "10n"], ["per", "Period", "20n"]],
     pul: v => [E(v.v1), E(v.v2), E(v.td), E(v.tr), E(v.tf), E(v.pw), E(v.per)] },
   triangle: { name: "Triangle", f: [["amp", "Amplitude (peak)", "1"], ["off", "DC offset", "0"], ["freq", "Frequency", "1k"], ["sym", "Symmetry (% rising)", "50"], ["td", "Delay", "0"]],
-    pul: v => { const per = 1 / E(v.freq), s = Math.min(99.8, Math.max(0.2, E(v.sym))) / 100, a = E(v.amp), o = E(v.off), k = 1 - 1e-6; return [o - a, o + a, E(v.td), per * s * k, per * (1 - s) * k, per * 1e-6, per]; } },
-  saw: { name: "Sawtooth", f: [["amp", "Amplitude (peak)", "1"], ["off", "DC offset", "0"], ["freq", "Frequency", "1k"], ["td", "Delay", "0"]],
-    pul: v => { const per = 1 / E(v.freq), a = E(v.amp), o = E(v.off); return [o - a, o + a, E(v.td), per * 0.998, per * 0.001, per * 0.001, per]; } },
+    pul: v => { const per = 1 / E(v.freq), s = Math.min(99.8, Math.max(0.2, E(v.sym))) / 100, a = E(v.amp), o = E(v.off), k = 1 - 1e-4; return [o - a, o + a, E(v.td), per * s * k, per * (1 - s) * k, per * 1e-4, per]; } },   // the short flat top keeps the solver from tripping over two breakpoints at the same instant
+  saw: { name: "Sawtooth", f: [["amp", "Amplitude (peak)", "1"], ["off", "DC offset", "0"], ["freq", "Frequency", "1k"], ["fb", "Flyback time (empty: 0.1 %)", ""], ["td", "Delay", "0"]],
+    pul: v => { const per = 1 / E(v.freq), a = E(v.amp), o = E(v.off); return [o - a, o + a, E(v.td), ...sawT(per, v.fb), per]; } },
   exp: { name: "Exponential (EXP)", f: [["v1", "Initial level", "0"], ["v2", "Target level", "1"], ["td1", "Rise delay", "0"], ["tau1", "Rise time constant", "1u"], ["td2", "Fall delay", "5u"], ["tau2", "Fall time constant", "1u"]],
     sp: v => `EXP(${["v1", "v2", "td1", "tau1", "td2", "tau2"].map(k => N(v[k])).join(" ")})`, dc: v => v.v1,
     ev: (v, t) => { const v1 = E(v.v1), v2 = E(v.v2), td1 = E(v.td1), t1 = E(v.tau1), td2 = E(v.td2), t2 = E(v.tau2); let y = v1; if (t >= td1) y += (v2 - v1) * (1 - Math.exp(-(t - td1) / t1)); if (t >= td2) y += (v1 - v2) * (1 - Math.exp(-(t - td2) / t2)); return y; }, per: v => E(v.td2) + 5 * E(v.tau2) },
@@ -215,8 +217,10 @@ const mtRows = v => Array.from({ length: mtN(v) }, (_, i) => { const r = { i: i 
 const mtSet = (v, rows) => { Object.keys(v).forEach(k => { if (/^t\d+_/.test(k)) delete v[k]; }); v.tn = String(rows.length); rows.forEach((r, i) => MT_KEYS.forEach(k => v[`t${i + 1}_${k}`] = k === "on" ? (r.on === false || r.on === "0" ? "0" : "1") : String(r[k] ?? ""))); };
 const mtDbm = v => v.tunit === "dBm", mtLv = x => parseFloat(String(x).replace(/−/g, "-").replace(/\s*dbm$/i, ""));
 const mtDuty = r => r.t === "square" ? Math.min(99, Math.max(1, E(r.d) || 50)) / 100 : 0.5;
+const mtFb = r => sawT(1 / E(r.f), r.d)[1] * E(r.f);   // flyback as a fraction of the period
+const mtSawC = r => { const q = Math.min(.98, Math.max(1e-6, mtFb(r))); return 2 * Math.sin(Math.PI * q) / (Math.PI ** 2 * q * (1 - q)); };
 // peak amplitude → amplitude of the line at the tone's own frequency (what a spectrum analyser shows)
-const mtCoef = r => r.t === "square" ? 4 / Math.PI * Math.sin(Math.PI * mtDuty(r)) : r.t === "tri" ? 8 / Math.PI ** 2 : r.t === "saw" ? 2 / Math.PI : 1;
+const mtCoef = r => r.t === "square" ? 4 / Math.PI * Math.sin(Math.PI * mtDuty(r)) : r.t === "tri" ? 8 / Math.PI ** 2 : r.t === "saw" ? mtSawC(r) : 1;
 // EMF peak of a row; dBm = available power of its fundamental, Vpk² / (8·Rs)
 const mtAmp = (v, r) => mtDbm(v) ? Math.sqrt(8 * (E(v.rs) || 0) * 1e-3 * 10 ** (mtLv(r.a) / 10)) / mtCoef(r) : E(r.a);
 const mtPh = r => E(r.p) || 0;
@@ -226,14 +230,15 @@ function mtEv(v, r, t) {
   if (r.t === "fm") return a * Math.sin(w * (f * t + ph) + (E(r.d) / E(r.m) || 0) * Math.sin(w * E(r.m) * t));
   if (r.t === "sine") return a * Math.sin(w * (f * t + ph));
   let x = (f * t + ph) % 1; if (x < 0) x += 1;
-  return r.t === "square" ? (x < mtDuty(r) ? a : -a) : r.t === "saw" ? a * (2 * x - 1) : a * (x < .5 ? 4 * x - 1 : 3 - 4 * x);
+  return r.t === "square" ? (x < mtDuty(r) ? a : -a) : r.t === "saw" ? (q => x < 1 - q ? a * (2 * x / (1 - q) - 1) : a * (1 - 2 * (x - 1 + q) / q))(mtFb(r)) : a * (x < .5 ? 4 * x - 1 : 3 - 4 * x);
 }
 function mtBad(v) {   // first problem of the table, or ""
   const rows = mtRows(v), pos = x => E(x) > 0 && isFinite(E(x)); if (!rows.length) return "add at least one tone";
   if (mtDbm(v) && !(E(v.rs) > 0)) return "levels in dBm need an internal resistance Rs (e.g. 50 Ω) — or switch the level unit to V";
   for (const r of rows) { if (!r.on) continue; const n = `tone ${r.i}: `;
     if (!pos(r.f)) return n + `frequency “${r.f}” is not valid`; if (!isFinite(mtDbm(v) ? mtLv(r.a) : E(r.a))) return n + `level “${r.a}” is not valid`;
-    if ((r.t === "am" || r.t === "fm") && !pos(r.m)) return n + "enter the modulation frequency"; if ((r.t === "am" || r.t === "fm") && !isFinite(E(r.d))) return n + (r.t === "am" ? "enter the modulation depth (%)" : "enter the peak deviation (Hz)"); }
+    if ((r.t === "am" || r.t === "fm") && !pos(r.m)) return n + "enter the modulation frequency"; if ((r.t === "am" || r.t === "fm") && !isFinite(E(r.d))) return n + (r.t === "am" ? "enter the modulation depth (%)" : "enter the peak deviation (Hz)");
+    if (r.t === "saw" && String(r.d ?? "").trim() && !(E(r.d) > 0 && E(r.d) < .98 / E(r.f))) return n + `the flyback time must be shorter than the period (${fmtEng(1 / E(r.f), "s", 4)})`; }
   return "";
 }
 // series string of independent sources: the named one carries DC and AC (so .dc / .noise / AC work as usual), one more per tone
@@ -244,7 +249,7 @@ function mtLines(p, a, b, ac) {
     if (r.t === "sine") W(r, r.i, `SIN(0 ${gx(A)} ${gx(f)} 0 0 ${gx(ph)})`);
     else if (r.t === "am") { const m = E(r.d) / 100, fm = E(r.m); W(r, r.i, `SIN(0 ${gx(A)} ${gx(f)} 0 0 ${gx(ph)})`); W(r, r.i + "L", `SIN(0 ${gx(A * m / 2)} ${gx(f - fm)} 0 0 ${gx(ph + 90)})`); W(r, r.i + "U", `SIN(0 ${gx(A * m / 2)} ${gx(f + fm)} 0 0 ${gx(ph - 90)})`); }   // carrier and its two sidebands
     else if (r.t === "fm") W(r, r.i, `SFFM(0 ${gx(A)} ${gx(E(r.m))} ${gx(E(r.d) / E(r.m))} ${gx(f)} ${TD0} 0 ${gx(ph)})`);
-    else { const td = -(((ph % 360) + 360) % 360) / 360 * T, e = T / 200, pul = r.t === "square" ? [-A, A, td, e, e, T * mtDuty(r) - e, T] : r.t === "saw" ? [-A, A, td, T * .998, T * .001, T * .001, T] : [-A, A, td, T * .5 * (1 - 1e-6), T * .5 * (1 - 1e-6), T * 1e-6, T];
+    else { const td = -(((ph % 360) + 360) % 360) / 360 * T, e = T / 200, pul = r.t === "square" ? [-A, A, td, e, e, T * mtDuty(r) - e, T] : r.t === "saw" ? [-A, A, td, ...sawT(T, r.d), T] : [-A, A, td, T * .5 * (1 - 1e-4), T * .5 * (1 - 1e-4), T * 1e-4, T];
       W(r, r.i, `PULSE(${pul.map(gx).join(" ")})`); } });
   return id.map((n, i) => `${n} ${i ? `${nm}_M${i}` : a} ${i < id.length - 1 ? `${nm}_M${i + 1}` : b} ${src[i]}`).join("\n");
 }
@@ -466,49 +471,71 @@ const ANA = { op: "DC operating point", dc: "DC sweep", tran: "Transient", ac: "
 const SPEC_MAX = 400000;
 const SPEC_U = [["dBm", "dBm (power)"], ["dBV", "dBV (rms)"], ["Vpk", "V peak"], ["Vrms", "V rms"]];
 function gcdF(fs) { let g = 0; for (const f of fs) { const x = f * 1e3, r = Math.round(x); if (!(r > 0) || Math.abs(x - r) > 1e-6 * Math.max(1, x * 1e-6) || r > 9e15) return 0; let a = g, b = r; while (b) { const t = a % b; a = b; b = t; } g = a; } return g / 1e3; }
+const SPEC_W = [["", "Auto"], ["rect", "None (rectangular)"], ["hann", "Hann"], ["hamming", "Hamming"], ["bh", "Blackman-Harris"], ["flat", "Flat-top"]];
+const WIN = { rect: [1], hann: [.5, .5], hamming: [.54, .46], bh: [.35875, .48829, .14128, .01168], flat: [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368] };
+const specMan = s => s.mode === "nfs";   // FFT given as size and sampling rate, like an ADC record
+// FFT size and sampling rate → length of the record and line spacing
+function specNF(s) { const n = Math.round(E(s.n)), fsa = E(s.fsa); return { n, fsa, ok: n >= 8 && n <= 2 ** 20 && fsa > 0 && isFinite(fsa), Tm: n / fsa, df: fsa / n }; }
 function specPlan(g, parts = doc.parts) {
-  const s = g.set, nm = g.name, blank = k => !String(s[k] ?? "").trim(), num = (k, t) => { const v = E(s[k]); if (!(v > 0 && isFinite(v))) throw new Error(`${nm}: invalid ${t}.`); return v; };
+  const s = g.set, nm = g.name, man = specMan(s), blank = k => !String(s[k] ?? "").trim(), num = (k, t) => { const v = E(s[k]); if (!(v > 0 && isFinite(v))) throw new Error(`${nm}: invalid ${t}.`); return v; };
   const vac = parts.filter(p => p.t === "VAC" && !p.off), src = vac.map(p => srcFreqs(p.v)), lo1 = Math.min(...vac.flatMap(p => p.v.sig === "multi" ? mtRows(p.v).filter(r => r.on).map(r => E(r.f)) : [srcFreqs(p.v).hi]).filter(f => f > 0)), fs = [...new Set(src.flatMap(x => x.f))].sort((a, b) => a - b), hi = Math.max(0, ...src.map(x => x.hi));
+  const ppp = Math.max(20, Math.min(500, parseInt(s.ppp) || 50)), whole = df => fs.length > 0 && fs.every(f => Math.abs(f / df - Math.round(f / df)) < 1e-6 * Math.max(1, f / df * 1e-3)), f0 = gcdF(fs);
+  if (man) {
+    const q = specNF(s); if (!(q.n >= 8 && q.n <= 2 ** 20)) throw new Error(`${nm}: the FFT size must be 8 … 1048576 points.`); if (!q.ok) throw new Error(`${nm}: enter the sampling rate Fs.`);
+    const { n: N, fsa: Fs, Tm, df } = q, coh = whole(df), win = s.win || (coh ? "rect" : "hann"), dl = blank("start") || E(s.start) === 0 ? 0 : num("start", "start delay"), flo = fs[0] || df;
+    // the record starts "start delay" after a whole number of common periods of all sources, so it always lands on the same part of the waveform
+    const P = f0 > 0 && 1 / f0 <= Math.max(50 * Tm, 100 / flo) ? 1 / f0 : 0, up = t => P ? Math.max(1, Math.ceil(t / P - 1e-9)) * P : t, Tb = up(blank("settle") ? Math.max(20 / flo, Tm) : num("settle", "settling time")), Ts = Tb + dl;
+    let dt = Math.min(hi > 0 ? 1 / (ppp * hi) : Infinity, 1 / (4 * Fs)); if ((Ts + Tm) / dt > SPEC_MAX) dt = Math.max(dt, Math.min((Ts + Tm) / SPEC_MAX, hi > 0 ? 1 / (20 * hi) : Infinity, 1 / Fs));
+    const steps = Math.ceil((Ts + Tm) / dt); if (steps > 1.5 * SPEC_MAX) throw new Error(`${nm}: ${(steps / 1e6).toPrecision(2)} million time steps would be needed (${fmtEng(Ts + Tm, "s", 3)} at Fs = ${fmtEng(Fs, "Hz", 4)}). Use a lower sampling rate, a smaller FFT or a shorter settling time.`);
+    return { df, coh: coh && win === "rect", win, fstop: Math.min(blank("fstop") ? Infinity : num("fstop", "stop frequency"), Fs / 2), dt, Tm, Ts, Tb, dl, shift: P ? Math.max(1, Math.ceil(Tm / P / 4)) * P : 0, steps, fs, N, Fs };
+  }
   if (!fs.length && (blank("fstop") || blank("df"))) throw new Error(`${nm}: no source has a repeating signal. Add a sine or multi-tone source, or set the stop frequency and the resolution.`);
-  const fstop = blank("fstop") ? (hi > 3 * lo1 ? 1.3 : 3.2) * hi : num("fstop", "stop frequency"), ppp = Math.max(20, Math.min(500, parseInt(s.ppp) || 50)), dt = Math.min(hi > 0 ? 1 / (ppp * hi) : Infinity, 1 / (12 * fstop)), flo = fs[0] || fstop / 100;
+  const fstop = blank("fstop") ? (hi > 3 * lo1 ? 1.3 : 3.2) * hi : num("fstop", "stop frequency"), dt = Math.min(hi > 0 ? 1 / (ppp * hi) : Infinity, 1 / (12 * fstop)), flo = fs[0] || fstop / 100;
   const st = Tm => blank("settle") ? Math.max(Tm, 20 / flo) : Math.max(Tm, num("settle", "settling time"));   // at least one window, so the last two can be compared
   const steps = Tm => (st(Tm) + Tm) / dt; let df, coh;
-  if (!blank("df")) { df = num("df", "frequency resolution"); coh = fs.length > 0 && fs.every(f => Math.abs(f / df - Math.round(f / df)) < 1e-6 * Math.max(1, f / df * 1e-3)); }
-  else { const f0 = gcdF(fs); coh = f0 > 0 && steps(1 / f0) <= SPEC_MAX; if (coh) df = f0; else { let d = fs[0]; for (let i = 1; i < fs.length; i++) d = Math.min(d, fs[i] - fs[i - 1]); df = d / 12; } }
-  const Tm = 1 / df, n = Math.ceil(steps(Tm));
+  if (!blank("df")) { df = num("df", "frequency resolution"); coh = whole(df); }
+  else { coh = f0 > 0 && steps(1 / f0) <= SPEC_MAX; if (coh) df = f0; else { let d = fs[0]; for (let i = 1; i < fs.length; i++) d = Math.min(d, fs[i] - fs[i - 1]); df = d / 12; } }
+  const Tm = 1 / df, n = Math.ceil(steps(Tm)), win = s.win || (coh ? "rect" : "flat");
   if (n > 1.5 * SPEC_MAX) throw new Error(`${nm}: ${(n / 1e6).toPrecision(2)} million time steps would be needed (highest tone ${fmtEng(hi || fstop, "Hz", 4)}, resolution ${fmtEng(df, "Hz", 3)}${blank("settle") ? "" : `, settling ${s.settle}`}). Use rounder tone frequencies, or set a coarser frequency resolution${blank("settle") ? "" : " or a shorter settling time"}.`);
-  return { df, coh, fstop: Math.max(fstop, df), dt, Tm, Ts: st(Tm), steps: n, fs };
+  return { df, coh: coh && win === "rect", win, fstop: Math.max(fstop, df), dt, Tm, Ts: st(Tm), Tb: st(Tm), dl: 0, shift: Tm, steps: n, fs };
 }
 // solver settings, tried in this order until one gets through: vendor op-amp models often refuse very tight tolerances
-const SPEC_OPT = [".options reltol=1e-4 vntol=1e-7", ".options reltol=1e-3", ".options reltol=1e-3 method=gear"];
-const specTran = q => `${SPEC_OPT[0]}\n.tran ${q.dt.toExponential(6)} ${(q.Ts + q.Tm).toExponential(12)} ${Math.max(0, q.Ts - q.Tm - 2 * q.dt).toExponential(12)} ${q.dt.toExponential(6)}`;
+const SPEC_OPT = [".options reltol=1e-4 vntol=1e-7", ".options reltol=1e-3 abstol=1e-9 itl4=100", ".options reltol=1e-3 method=gear"];
+const specTran = q => `${SPEC_OPT[0]}\n.tran ${q.dt.toExponential(6)} ${(q.Ts + q.Tm).toExponential(12)} ${Math.max(0, q.Ts - q.shift - 4 * q.dt).toExponential(12)} ${q.dt.toExponential(6)}`;
 const specSave = map => { const v = new Set(); map.forEach(m => { const d = /^vd\(([^,]+),([^)]+)\)$/.exec(m.v); (d ? [d[1], d[2]].filter(x => x !== "0").map(x => `v(${x})`) : [m.v]).forEach(x => v.add(x)); }); return v.size ? `.save ${[...v].join(" ")}\n` : ""; };
 function fft(re, im) {   // in place, radix 2
   const n = re.length; for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
   for (let len = 2; len <= n; len <<= 1) { const h = len >> 1, c = new Float64Array(h), s = new Float64Array(h); for (let k = 0; k < h; k++) { const a = -2 * Math.PI * k / len; c[k] = Math.cos(a); s[k] = Math.sin(a); }
     for (let i = 0; i < n; i += len) for (let k = 0; k < h; k++) { const a = i + k, b = a + h, x = re[b] * c[k] - im[b] * s[k], y = re[b] * s[k] + im[b] * c[k]; re[b] = re[a] - x; im[b] = im[a] - y; re[a] += x; im[a] += y; } }
 }
-const FLATTOP = [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368];
-// (sampled up to 8× denser than the simulator's steps, so the harmonics of sharp edges do not fold back onto the lines)
-// peak amplitude of every bin 0 … fstop over the window that ends at tEnd (bin 0 = DC value)
+function dftAny(x) {   // spectrum of a real record of any length (Bluestein when it is not a power of two)
+  const n = x.length; if ((n & (n - 1)) === 0) { const re = Float64Array.from(x), im = new Float64Array(n); fft(re, im); return [re, im]; }
+  const m = 2 ** Math.ceil(Math.log2(2 * n)), c = new Float64Array(n), d = new Float64Array(n), ar = new Float64Array(m), ai = new Float64Array(m), br = new Float64Array(m), bi = new Float64Array(m);
+  for (let k = 0; k < n; k++) { const a = Math.PI * ((k * k) % (2 * n)) / n; c[k] = Math.cos(a); d[k] = Math.sin(a); ar[k] = x[k] * c[k]; ai[k] = -x[k] * d[k]; br[k] = c[k]; bi[k] = d[k]; if (k) { br[m - k] = c[k]; bi[m - k] = d[k]; } }
+  fft(ar, ai); fft(br, bi); for (let i = 0; i < m; i++) { const r = ar[i] * br[i] - ai[i] * bi[i], q = ar[i] * bi[i] + ai[i] * br[i]; ar[i] = r; ai[i] = -q; } fft(ar, ai);
+  const re = new Float64Array(n), im = new Float64Array(n); for (let k = 0; k < n; k++) { const r = ar[k] / m, q = -ai[k] / m; re[k] = r * c[k] + q * d[k]; im[k] = q * c[k] - r * d[k]; } return [re, im];
+}
+// amplitude of every bin 0 … fstop over the window that ends at tEnd (bin 0 = DC value)
 function specAmp(t, y, q, tEnd) {
-  const n = t.length, N0 = 2 ** Math.ceil(Math.log2(Math.max(64, q.Tm / q.dt))), N = Math.max(N0, Math.min(N0 * 8, 2 ** 20)), re = new Float64Array(N), im = new Float64Array(N), t0 = tEnd - q.Tm, h = q.Tm / N; let j = 0;
+  // a given FFT size is sampled exactly at Fs, like an ADC (content above Fs/2 folds back); otherwise up to 8× denser than the simulator's steps
+  const n = t.length, N0 = 2 ** Math.ceil(Math.log2(Math.max(64, q.Tm / q.dt))), N = q.N || Math.max(N0, Math.min(N0 * 8, 2 ** 20)), ys = new Float64Array(N), W = WIN[q.win] || WIN.rect, t0 = tEnd - q.Tm, h = q.Tm / N, wf = i => { const c = 2 * Math.PI * i / N; let w = 0; for (let k = 0; k < W.length; k++) w += (k & 1 ? -1 : 1) * W[k] * Math.cos(k * c); return w / W[0]; }; let j = 0, dc = 0;
   for (let i = 0; i < N; i++) { const x = t0 + i * h; while (j < n - 2 && t[j + 1] <= x) j++;
     const k = Math.max(0, Math.min(n - 4, j - 1)), a = t[j + 1] - t[j]; let v;
     // cubic through the simulator's own points; next to a source edge (very uneven steps) linear, so the cubic cannot ring
     const u1 = t[k + 1] - t[k], u3 = t[k + 3] - t[k + 2];
     if (u1 < a * .15 || u3 < a * .15 || u1 > a * 6 || u3 > a * 6) v = y[j] + (y[j + 1] - y[j]) * (x - t[j]) / (a || 1e-30);
     else { v = 0; for (let p = 0; p < 4; p++) { let w = 1; for (let r = 0; r < 4; r++) if (r !== p) w *= (x - t[k + r]) / ((t[k + p] - t[k + r]) || 1e-30); v += w * y[k + p]; } }
-    if (!q.coh) { const c = 2 * Math.PI * i / N; v *= (FLATTOP[0] - FLATTOP[1] * Math.cos(c) + FLATTOP[2] * Math.cos(2 * c) - FLATTOP[3] * Math.cos(3 * c) + FLATTOP[4] * Math.cos(4 * c)) / FLATTOP[0]; }
-    re[i] = v; }
-  fft(re, im); const M = Math.min(N / 2, Math.floor(q.fstop / q.df + 1e-6)) + 1, A = new Float64Array(M);
-  for (let i = 0; i < M; i++) A[i] = Math.hypot(re[i], im[i]) / N * (i ? 2 : 1);
-  return A;
+    ys[i] = v; dc += v * (W.length > 1 ? wf(i) : 1); }
+  dc /= N; if (W.length > 1 || !q.coh) for (let i = 0; i < N; i++) ys[i] = (ys[i] - dc) * (W.length > 1 ? wf(i) : 1);   // DC is taken out first, so it does not leak into the first bins
+  else for (let i = 0; i < N; i++) ys[i] -= dc;
+  const [re, im] = dftAny(ys), M = Math.min(Math.floor(N / 2), Math.floor(q.fstop / q.df + 1e-6)) + 1, A = new Float64Array(M);
+  for (let i = 1; i < M; i++) A[i] = Math.hypot(re[i], im[i]) / N * (2 * i === N ? 1 : 2);
+  A[0] = Math.abs(dc); return A;
 }
 // simulator columns → amplitude spectra, plus a check that the circuit has settled (last window against the one before it)
 function specCols(cols, map, q) {
   const get0 = k => cols.find(c => c.name.toLowerCase() === k), get = k => get0(k) || diffCol(get0, k), t = cols[0].re, tE = t[t.length - 1], out = []; let n = 0, drift = 0;
-  map.forEach(m => { const c = get(m.v); if (!c || t.length < 8) return; const A = specAmp(t, c.re, q, tE), B = specAmp(t, c.re, q, tE - q.Tm); n = A.length; let mx = 0; for (let i = 1; i < n; i++) mx = Math.max(mx, A[i]);
+  map.forEach(m => { const c = get(m.v); if (!c || t.length < 8) return; const A = specAmp(t, c.re, q, tE), B = q.shift ? specAmp(t, c.re, q, tE - q.shift) : A; n = A.length; let mx = 0; for (let i = 1; i < n; i++) mx = Math.max(mx, A[i]);
     if (mx > 1e-9) for (let i = 1; i < n; i++) if (A[i] > mx * 1e-2 && (q.coh || (A[i] >= A[i - 1] && A[i] >= (A[i + 1] || 0)))) drift = Math.max(drift, Math.abs(20 * Math.log10((B[i] || 1e-30) / A[i])));
     out.push({ name: m.v, re: A }); });
   const x = new Float64Array(n); for (let i = 0; i < n; i++) x[i] = i * q.df; x.snap = true;   // snap: values exist only at the bins
@@ -524,10 +551,10 @@ function specY(g, A, isI) {   // peak amplitudes → display unit
 const specDb = g => !/^V/.test(g.set.unit || "dBm"), specDyn = g => Math.max(10, Math.min(250, parseFloat(g.set.dyn) || 90));
 // spectral lines of a trace in view, strongest first
 function specPeaks(s, pv, g, max = 40) {
-  const x = s.run.x, y = s.y, coh = s.run.coh !== false, db = specDb(g), out = []; let mx = -Infinity; if (!y) return out;
+  const x = s.run.x, y = s.y, coh = s.run.coh !== false, db = specDb(g), nb = { flat: 4, bh: 3 }[(s.run.plan || {}).win] || 2, out = []; let mx = -Infinity; if (!y) return out;
   for (let i = 0; i < x.length; i++) if (isFinite(y[i]) && y[i] > mx) mx = y[i];
   const th = db ? mx - Math.min(90, specDyn(g)) : mx * 10 ** (-60 / 20);
-  for (let i = 0; i < x.length; i++) { if (!isFinite(y[i]) || y[i] < th || x[i] < pv.x0 - 1e-9 || x[i] > pv.x1 * (1 + 1e-12)) continue; if (!coh) { let top = true; for (let d = 1; d <= 4 && top; d++) if (y[i - d] > y[i] || y[i + d] >= y[i]) top = false; if (!top) continue; } out.push({ x: x[i], y: y[i], i }); }
+  for (let i = 0; i < x.length; i++) { if (!isFinite(y[i]) || y[i] < th || x[i] < pv.x0 - 1e-9 || x[i] > pv.x1 * (1 + 1e-12)) continue; if (!coh) { let top = true; for (let d = 1; d <= nb && top; d++) if (y[i - d] > y[i] || y[i + d] >= y[i]) top = false; if (!top) continue; } out.push({ x: x[i], y: y[i], i }); }
   return out.sort((a, b) => b.y - a.y).slice(0, max);
 }
 // markers sit on a spectral line: strongest bin within a few pixels
@@ -586,7 +613,7 @@ function newGraph(ana, name) {
   const n = doc ? doc.graphs.filter(g => g.ana === ana).length + 1 : 1;
   return {
     id: nid(), ana, name: name || `${ana === "ls" ? "Large signal" : ana === "spec" ? "Spectrum" : ANA[ana].replace(" analysis", "")} ${n}`,
-    set: { ls: lsDefaults(srcs, vps), tran: { tstop: "1m", tmax: "" }, ac: { fstart: "1", fstop: "100M", ppd: "50" }, dc: { src: srcs[0]?.ref || "", start: "0", stop: "5", step: "10m" }, spec: { fstop: "", df: "", settle: "", ppp: "50", unit: "dBm", rl: "50", dyn: "90", dc: "", lab: "1" }, noise: { src: (srcs.find(p => p.t === "VAC") || srcs[0])?.ref || "", out: vps[vps.length - 1]?.id || "", fstart: "10", fstop: "100M", ppd: "20", temp: "16.85", nfrs: "", nout: "" } }[ana] || {},
+    set: { ls: lsDefaults(srcs, vps), tran: { tstop: "1m", tmax: "" }, ac: { fstart: "1", fstop: "100M", ppd: "50" }, dc: { src: srcs[0]?.ref || "", start: "0", stop: "5", step: "10m" }, spec: { mode: "auto", n: "1024", fsa: "10M", win: "", start: "", fstop: "", df: "", settle: "", ppp: "50", unit: "dBm", rl: "50", dyn: "90", dc: "", lab: "1" }, noise: { src: (srcs.find(p => p.t === "VAC") || srcs[0])?.ref || "", out: vps[vps.length - 1]?.id || "", fstart: "10", fstop: "100M", ppd: "20", temp: "16.85", nfrs: "", nout: "" } }[ana] || {},
     probes: ana === "noise" || ana === "op" || ana === "ls" ? [] : doc ? doc.parts.filter(isProbe).map(p => p.id) : [],
     sp: ana === "ac" && doc ? (n => n >= 2 ? ["S11", "S21"] : n === 1 ? ["S11"] : [])(doc.parts.filter(p => p.t === "port").length) : [],
     ref: "", disp: "dbphase", hidden: ana === "ls" ? ["ph"] : [], cur: [], ui: {}, multi: { mode: "off", step: { pid: "", key: "value", vals: "" }, mc: { n: "30", dist: "gauss" } }
@@ -1913,18 +1940,18 @@ const engIn = f => { const t = [[1e9, "G"], [1e6, "M"], [1e3, "k"]].find(u => f 
 // table of tones in the source's properties
 function mtHTML(v) {
   const u = mtDbm(v) ? "dBm" : "V", inp = (k, i, val, lab, ph = "", dis) => `<input data-k="v.t${i}_${k}" value="${esc(val ?? "")}" placeholder="${esc(ph)}" aria-label="Tone ${i} ${lab}" spellcheck="false" autocomplete="off"${dis ? " disabled" : ""}>`;
-  const rows = mtRows(v).map(r => { const md = r.t === "am" || r.t === "fm", sq = r.t === "square", i = r.i;
+  const rows = mtRows(v).map(r => { const md = r.t === "am" || r.t === "fm", sq = r.t === "square" || r.t === "saw", i = r.i, un = { am: "%", fm: "Hz", square: "%", saw: "s" }[r.t] || "";
     return `<div class="mtr${r.on ? "" : " off"}"><label class="mtc" title="Tone on / off"><input type="checkbox" data-mton="${i}" aria-label="Tone ${i} on"${r.on ? " checked" : ""}><input type="hidden" data-k="v.t${i}_on" value="${r.on ? "1" : "0"}"></label>
       <select data-k="v.t${i}_t" data-mtt="${i}" aria-label="Tone ${i} type">${MT_TYPES.map(([a, b]) => `<option value="${a}"${a === r.t ? " selected" : ""}>${b}</option>`).join("")}</select>
       ${inp("f", i, r.f, "frequency", "2.4G")}${inp("a", i, r.a, "level", mtDbm(v) ? "-10" : "100m")}${inp("p", i, r.p, "phase", "0")}
       ${md ? inp("m", i, r.m, "modulation frequency", "mod. freq.") : `<span class="mtx">–</span><input type="hidden" data-k="v.t${i}_m" value="${esc(r.m ?? "")}">`}
-      ${md || sq ? inp("d", i, r.d, r.t === "am" ? "depth %" : r.t === "fm" ? "peak deviation" : "duty %", r.t === "am" ? "depth %" : r.t === "fm" ? "deviation Hz" : "duty 50 %") : `<span class="mtx">–</span><input type="hidden" data-k="v.t${i}_d" value="${esc(r.d ?? "")}">`}
+      ${md || sq ? `<span class="mtu">${inp("d", i, r.d, { am: "depth %", fm: "peak deviation in Hz", square: "duty %", saw: "flyback time in seconds" }[r.t], { am: "depth", fm: "deviation", square: "duty 50", saw: "flyback" }[r.t])}<i>${un}</i></span>` : `<span class="mtx">–</span><input type="hidden" data-k="v.t${i}_d" value="${esc(r.d ?? "")}">`}
       <button type="button" class="mtd" data-mtdel="${i}" title="Remove this tone" aria-label="Remove tone ${i}">×</button></div>`; }).join("");
-  return `<input type="hidden" data-k="v.tn" value="${mtN(v)}"><div class="mt"><div class="mtr mth"><span>On</span><span>Type</span><span>Frequency (Hz)</span><span><select data-k="v.tunit" id="mtU" aria-label="Level unit"><option value="V"${u === "V" ? " selected" : ""}>Level (V peak)</option><option value="dBm"${u === "dBm" ? " selected" : ""}>Level (dBm)</option></select></span><span>Phase (°)</span><span>Mod. freq. (Hz)</span><span>Depth % / dev. Hz / duty %</span><span></span></div>${rows}</div>
+  return `<input type="hidden" data-k="v.tn" value="${mtN(v)}"><div class="mt"><div class="mtr mth"><span>On</span><span>Type</span><span>Frequency (Hz)</span><span><select data-k="v.tunit" id="mtU" aria-label="Level unit"><option value="V"${u === "V" ? " selected" : ""}>Level (V peak)</option><option value="dBm"${u === "dBm" ? " selected" : ""}>Level (dBm)</option></select></span><span>Phase (°)</span><span>Mod. freq. (Hz)</span><span>Depth · dev. · duty · flyback</span><span></span></div>${rows}</div>
     <div class="mtb"><button type="button" class="btn" data-mtadd>+ Add tone</button><span class="note" id="mtMsg"></span></div>
     <details class="more" id="mtMix"><summary>Fill in as a mixer output…</summary><div class="cols2" style="margin-top:8px">${row("Input frequency (RF or IF)", "mx.fr", v.mx_fr ?? "2.4G")}${row("LO frequency", "mx.fl", v.mx_fl ?? "2.3G")}${row("Input power (dBm)", "mx.pr", v.mx_pr ?? "-10")}${row("LO power (dBm)", "mx.pl", v.mx_pl ?? "7")}${row("Conversion loss (dB)", "mx.cl", v.mx_cl ?? "7")}${row("LO → output isolation (dB)", "mx.il", v.mx_il ?? "30")}${row("Input → output isolation (dB)", "mx.ir", v.mx_ir ?? "25")}<div class="row"><label></label><button type="button" class="btn" data-mtmix>Fill the table</button></div></div><div class="note">Writes four tones: the difference and the sum at input power − conversion loss, plus the LO and input leakage. Take the numbers from your mixer's datasheet; negative loss = conversion gain. It replaces the rows above.</div></details>
     <div class="cols2">${row("DC offset", "v.off", v.off ?? "0")}${row("AC analysis amplitude", "v.acm", v.acm ?? "1", "1 = read gain in dB")}</div>
-    <div class="note">V = open-circuit (EMF) peak. dBm = power each tone delivers into a matched load, Vpk² / (8·Rs); for square, triangle and sawtooth it is the power of the fundamental. Look at the result with <b>Simulate → Spectrum (FFT)</b>.</div>`;
+    <div class="note">V = open-circuit (EMF) peak. dBm = power each tone delivers into a matched load, Vpk² / (8·Rs); for square, triangle and sawtooth it is the power of the fundamental. Sawtooth flyback: time of the fall back to the start (e.g. 5u); empty = 0.1 % of the period. Look at the result with <b>Simulate → Spectrum (FFT)</b>.</div>`;
 }
 function bindMt(tmp) {
   const bd = $(".bd", dlg), redraw = () => drawSigFields(tmp);
@@ -2099,9 +2126,13 @@ function simDialog(g, isNew) {
       + `<details class="more"><summary>Accuracy</summary><div class="cols2" style="margin-top:8px">${row("Settling periods", "s.settle", s.settle, "10")}${row("Measured periods", "s.meas", s.meas, "4")}${row("Points / period", "s.ppp", s.ppp, "100")}</div><div class="note">Each point is one transient: the circuit settles for the first periods, then the fundamental, H2 and H3 come from an exact DFT over whole periods. Circuits with slow time constants (coupling capacitors, bias networks) need more settling periods.</div></details>`
       + `<div class="note">Like harmonic balance in AWR: the source is driven with a sine of each level (or frequency) and the circuit's real non-linear behaviour — clipping, slew rate, compression — is simulated. dBm is the source's available power, Vpk² / (8·Rs). Gain reference “the source” gives the transducer gain Pout − Pavs (needs Rs and a load), or Vout / EMF; a probe gives the voltage gain Out / In, like the AC graph. P1dB is marked on the gain curve.</div>`;
   }
-  if (g.ana === "spec") b += `<div class="cols2">${srow("Show as", "s.unit", s.unit, SPEC_U)}${row("Load for dBm (Ω)", "s.rl", s.rl, "50")}${row("Stop frequency", "s.fstop", s.fstop, "auto")}${row("Resolution Δf (Hz)", "s.df", s.df, "auto")}</div>`
+  if (g.ana === "spec") { const man = specMan(s);
+    b += `<div class="cols2">${srow("Show as", "s.unit", s.unit, SPEC_U)}${row("Load for dBm (Ω)", "s.rl", s.rl, "50")}</div>${srow("FFT record", "s.mode", man ? "nfs" : "auto", [["auto", "Automatic (whole periods of the tones)"], ["nfs", "FFT size and sampling rate"]])}`
+      + `<div id="spN"${man ? "" : " hidden"}><div class="cols2">${row("FFT size (points)", "s.n", s.n ?? "1024", "1024")}${row("Sampling rate Fs", "s.fsa", s.fsa ?? "10M", "10M")}${row("Start delay (s)", "s.start", s.start ?? "", "0 = start of period")}</div><div class="note" id="spI" style="font-size:13px"></div></div>`
+      + `<div class="cols2"><div id="spD"${man ? " hidden" : ""}>${row("Resolution Δf (Hz)", "s.df", s.df, "auto")}</div>${srow("Window", "s.win", s.win || "", SPEC_W)}${row("Stop frequency", "s.fstop", s.fstop, "auto")}</div>`
       + `<details class="more"${s.settle || s.dc === "1" || s.lab === "" ? " open" : ""}><summary>Accuracy and display</summary><div class="cols2" style="margin-top:8px">${row("Settling time", "s.settle", s.settle, "auto")}${row("Points / period", "s.ppp", s.ppp, "50")}${row("Range shown (dB)", "s.dyn", s.dyn, "90")}${srow("DC line", "s.dc", s.dc || "", [["", "Hidden"], ["1", "Shown"]])}${srow("Line labels", "s.lab", s.lab ?? "1", [["1", "Shown"], ["", "Hidden"]])}</div></details>`
-      + `<div class="note">Runs a transient, waits for the circuit to settle and takes an FFT — so filtering, harmonics and intermodulation of the real circuit are all included. When the tones share a common step (100 MHz and 110 MHz → 10 MHz) the FFT covers whole periods and every line is exact; otherwise a flat-top window is used. Auto: the stop frequency covers all tones, the settling time starts at 20 periods of the lowest tone and is extended until the lines stop moving. dBm = Vrms² / load at the probed node.</div>`;
+      + `<div class="note" id="spT0"${man ? " hidden" : ""}>Runs a transient, waits for the circuit to settle and takes an FFT — so filtering, harmonics and intermodulation of the real circuit are all included. When the tones share a common step (100 MHz and 110 MHz → 10 MHz) the FFT covers whole periods and every line is exact; otherwise a flat-top window is used. Auto: the stop frequency covers all tones, the settling time starts at 20 periods of the lowest tone and is extended until the lines stop moving. dBm = Vrms² / load at the probed node.</div>`
+      + `<div class="note" id="spT1"${man ? "" : " hidden"}>Takes exactly this many samples, like an ADC: once the circuit has settled, the record starts at the beginning of the sources' common period plus the start delay — use the delay to skip a flyback or its ringing. Like in a real ADC, anything above Fs/2 folds back. Auto window: none when the record holds whole periods, else Hann. dBm = Vrms² / load at the probed node.</div>`; }
   b += `</fieldset>`;
   if (g.ana !== "op" && g.ana !== "noise" && g.ana !== "ls") b += `<fieldset class="fs"><legend>Probes to plot</legend>${probeList(g)}</fieldset>`;
   const ports = portList();
@@ -2113,7 +2144,13 @@ function simDialog(g, isNew) {
     b += `<details class="more"${m.mode !== "off" ? " open" : ""}><summary>Parameter sweep / Monte Carlo${m.mode !== "off" ? " — " + (m.mode === "step" ? "sweep on" : "Monte Carlo on") : ""}</summary><div style="margin-top:10px">${srow("Mode", "m.mode", m.mode, [["off", "Off"], ["step", "Parameter sweep"], ["mc", "Monte Carlo"]])}<div id="mstep"${m.mode === "step" ? "" : " hidden"}>${srow("Part", "m.pid", p0 ? p0.id : "", ps.map(q => [q.id, isEqn(q) ? "Equations · variable" : isPwr(q) ? `${q.v.name} · DC power port` : q.ref + " · " + (q.t === "lib" ? q.lib : PDEF[q.t].name)]))}${srow("Property", "m.key", keys.some(k => k[0] === m.step.key) ? m.step.key : keys[0]?.[0] || "", keys)}${row("Values", "m.vals", m.step.vals, "100 249 1k  ·  lin 100 1k 10  ·  log 10 10k 7")}<div class="note">A list, linear (<b>lin a b n</b>) or logarithmic (<b>log a b n</b>). For a model sweep type model names: 2N3904 BC547B. At most 50 steps.</div></div><div id="mmc"${m.mode === "mc" ? "" : " hidden"}><div class="cols2">${row("Runs", "m.n", m.mc.n)}${srow("Distribution", "m.dist", m.mc.dist, [["gauss", "Gaussian (tolerance = 3σ)"], ["uniform", "Uniform"]])}</div><div class="note">R, C and L values vary within each part's tolerance (default R 1 %, C/L 5 %; change it in the part's properties). The nominal curve is drawn thick.</div></div></div></details>`;
   }
   openDlg({ title: isNew ? `New analysis: ${ANA[g.ana]}` : `Analysis settings: ${g.name}`, body: b, buttons: [{ label: "Cancel" }, { label: isNew ? "Add" : "Save", act: () => saveSim(g, isNew, false) }, { label: isNew ? "Add and run" : "Save and run", cls: "pri", act: () => saveSim(g, isNew, true) }] });
-  dlg.querySelector("[data-k='s.mode']")?.addEventListener("change", e => { $("#lsP", dlg).hidden = e.target.value === "freq"; $("#lsF", dlg).hidden = e.target.value !== "freq"; });
+  if (g.ana === "spec") {   // live read-out of the record: length, resolution, span
+    const f = k => dlg.querySelector(`[data-k='s.${k}']`), upd = () => { const man = f("mode").value === "nfs"; $("#spN", dlg).hidden = $("#spT1", dlg).hidden = !man; $("#spD", dlg).hidden = $("#spT0", dlg).hidden = man; if (!man) return;
+      const q = specNF({ n: f("n").value, fsa: f("fsa").value }), box = $("#spI", dlg); if (!q.ok) { box.innerHTML = `<span style="color:var(--bad)">Enter an FFT size (8 … 1048576) and a sampling rate.</span>`; return; }
+      let ex = ""; try { const p = specPlan({ ...g, set: { ...g.set, ...Object.fromEntries(["mode", "n", "fsa", "win", "start", "fstop", "settle", "ppp"].map(k => [k, f(k).value])) } }, eqSubst(doc.parts, eqNow().vars)); ex = `<br>Record from ${fmtEng(p.Ts, "s", 5)} to ${fmtEng(p.Ts + p.Tm, "s", 5)} · window: ${p.win === "rect" ? "none" + (p.coh ? " (whole periods)" : "") : SPEC_W.find(w => w[0] === p.win)[1]}`; } catch (e) { ex = `<br><span style="color:var(--bad)">${esc(e.message.replace(/^[^:]*: /, ""))}</span>`; }
+      box.innerHTML = `FFT time <b>${fmtEng(q.Tm, "s", 5)}</b> · resolution Fs/N <b>${fmtEng(q.df, "Hz", 5)}</b> · span 0 … Fs/2 = <b>${fmtEng(q.fsa / 2, "Hz", 5)}</b>${ex}`; };
+    $(".bd", dlg).addEventListener("input", upd); $(".bd", dlg).addEventListener("change", upd); upd();
+  } else dlg.querySelector("[data-k='s.mode']")?.addEventListener("change", e => { $("#lsP", dlg).hidden = e.target.value === "freq"; $("#lsF", dlg).hidden = e.target.value !== "freq"; });
   dlg.querySelector("[data-k='s.unit']")?.addEventListener("change", e => { const d = e.target.value === "dBm", f = k => dlg.querySelector(`[data-k='${k}']`);
     $("#lsStep", dlg).hidden = !d; $("#lsN", dlg).hidden = d;
     const conv = (v, toDbm) => { const p = srcPart(dlg.querySelector("[data-k='s.src']").value), rs = p ? E(p.v.rs) || 0 : 0; if (!(rs > 0)) return v; if (toDbm) { const a = E(v); return a > 0 ? (10 * Math.log10(a * a / (8 * rs) / 1e-3)).toFixed(1) : v; } const x = parseFloat(v); return isFinite(x) ? gnum(+Math.sqrt(8 * rs * 1e-3 * 10 ** (x / 10)).toPrecision(3)) : v; };
@@ -2131,6 +2168,7 @@ function saveSim(g, isNew, run) {
   const spc = $$("[data-sp]", dlg); if (spc.length) ng.sp = spc.filter(c => c.checked).map(c => c.dataset.sp);
   const cb = $$("[data-probe]", dlg); if (cb.length) ng.probes = cb.filter(c => c.checked).map(c => c.dataset.probe);
   if (k["m.mode"] !== undefined) ng.multi = { mode: k["m.mode"], step: { pid: k["m.pid"] || "", key: k["m.key"] || "value", vals: k["m.vals"] || "" }, mc: { n: k["m.n"] || "30", dist: k["m.dist"] || "gauss" } };
+  if (ng.ana === "spec" && specMan(ng.set)) { if (!specNF(ng.set).ok) { toast("Enter an FFT size (8 … 1048576 points) and a sampling rate.", true); return false; } if (String(ng.set.start || "").trim() && !(E(ng.set.start) >= 0)) { toast("Invalid start delay.", true); return false; } }
   if (ng.ana === "spec") { for (const [kk, t] of [["fstop", "stop frequency"], ["df", "resolution"], ["settle", "settling time"], ["rl", "load"]]) if (String(ng.set[kk] || "").trim() ? !(E(ng.set[kk]) > 0) : kk === "rl" && ng.set.unit === "dBm") { toast(`Invalid ${t}.`, true); return false; } }
   if (ng.ana === "tran" && !(E(ng.set.tstop) > 0)) { toast("Invalid stop time.", true); return false; }
   if ((ng.ana === "ac" || ng.ana === "noise") && !(E(ng.set.fstart) > 0 && E(ng.set.fstop) > E(ng.set.fstart))) { toast("Invalid frequency range.", true); return false; }
@@ -2563,7 +2601,7 @@ function onPart(m) {
   } else if (m.result && j.g.ana === "spec") {   // keep only the spectra
     const q = j.q[r.vi], sc = specCols(m.result.cols, j.tm.map, q.nl.plan), P = q.nl.plan;
     if (sc.drift > .1 && !String(j.g.set.settle || "").trim()) {   // automatic settling time was too short for this circuit: wait 4× longer and measure again
-      const P2 = { ...P, Ts: P.Ts * 4 }; P2.steps = Math.ceil((P2.Ts + P2.Tm) / P2.dt);
+      const P2 = { ...P, Tb: P.Tb * 4, Ts: P.Tb * 4 + P.dl }; P2.steps = Math.ceil((P2.Ts + P2.Tm) / P2.dt);
       if (P2.steps <= 1.5 * SPEC_MAX && (m.ms || 0) * 4 < 120000) { q.nl = { ...q.nl, plan: P2, txt: q.nl.txt.replace(specTran(P), specTran(P2)) }; nextRun(r.relax); return; }
     }
     if (sc.x.length) { j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, dr: null, plan: q.nl.plan, drift: sc.drift, r: { cols: sc.cols, numPoints: sc.x.length } });
@@ -2676,7 +2714,7 @@ function uiOf(g, k) { g.ui ||= {}; const d = { lg: { open: true }, ro: { open: f
 function setGraphBusy(id, on) { const el = views.get(id); if (!el) return; const b = el.querySelector("[data-a=run]"); if (b) { b.disabled = on; b.textContent = on ? "Running…" : "▶ Run"; } }
 function graphMeta(g) {
   const s = g.set, F = (v, u) => fmtEng(E(v), u, 4);
-  const m = { ls: s.mode === "freq" ? `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} at ${s.lvl}${s.unit === "dBm" ? " dBm" : " V"}` : `${s.start} → ${s.stop}${s.unit === "dBm" ? " dBm" : " V"} at ${F(s.f0, "Hz")}`, op: "all nodes", dc: `${s.src}: ${s.start} → ${s.stop} · step ${s.step}`, tran: `0 → ${F(s.tstop, "s")}`, ac: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} · ${s.ppd} pts/dec`, noise: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")}`, spec: (r => r && r.kind === "spec" && r.runs[0].plan ? `0 → ${fmtEng(r.runs[0].plan.fstop, "Hz", 4)} · Δf ${fmtEng(r.runs[0].plan.df, "Hz", 4)}${r.runs[0].coh ? "" : " · flat-top window"}` : "FFT of a transient")(RES[g.id]) }[g.ana];
+  const m = { ls: s.mode === "freq" ? `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} at ${s.lvl}${s.unit === "dBm" ? " dBm" : " V"}` : `${s.start} → ${s.stop}${s.unit === "dBm" ? " dBm" : " V"} at ${F(s.f0, "Hz")}`, op: "all nodes", dc: `${s.src}: ${s.start} → ${s.stop} · step ${s.step}`, tran: `0 → ${F(s.tstop, "s")}`, ac: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} · ${s.ppd} pts/dec`, noise: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")}`, spec: (r => r && r.kind === "spec" && r.runs[0].plan ? `0 → ${fmtEng(r.runs[0].plan.fstop, "Hz", 4)} · Δf ${fmtEng(r.runs[0].plan.df, "Hz", 4)}${(p => (p.N ? ` · ${p.N} points at ${fmtEng(p.Fs, "Hz", 4)} = ${fmtEng(p.Tm, "s", 4)} from ${fmtEng(p.Ts, "s", 5)}` : "") + (p.win === "rect" ? "" : ` · ${(SPEC_W.find(w => w[0] === p.win) || ["", ""])[1]} window`))(r.runs[0].plan)}` : "FFT of a transient")(RES[g.id]) }[g.ana];
   return m + (g.multi && g.multi.mode === "step" ? " · sweep" : g.multi && g.multi.mode === "mc" ? ` · MC ×${g.multi.mc.n}` : "");
 }
 function styleOf(res, ti, ri, run) {

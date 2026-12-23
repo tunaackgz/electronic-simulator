@@ -162,6 +162,8 @@ function fixPoly(text) {
 }
 
 // ================================================================ AC source signals
+const gx = v => String(+(+v).toPrecision(12));   // full precision: tone frequencies must stay exact multiples of each other
+const TD0 = "-1e-18";                            // AM / FM sources output 0 while time ≤ TD: a tiny negative delay makes t = 0 correct too
 const SIG = {
   none: { name: "None (DC + AC small signal only)", f: [["off", "DC value", "0"], ["acm", "AC amplitude", "1"]], sp: () => "", dc: v => v.off, amp: v => E(v.acm) },
   sine: { name: "Sine", f: [["amp", "Amplitude (peak)", "1"], ["off", "DC offset", "0"], ["freq", "Frequency", "1k"], ["phase", "Phase (°)", "0"], ["td", "Delay", "0"], ["damp", "Damping (1/s)", "0"]],
@@ -179,15 +181,19 @@ const SIG = {
     sp: v => `EXP(${["v1", "v2", "td1", "tau1", "td2", "tau2"].map(k => N(v[k])).join(" ")})`, dc: v => v.v1,
     ev: (v, t) => { const v1 = E(v.v1), v2 = E(v.v2), td1 = E(v.td1), t1 = E(v.tau1), td2 = E(v.td2), t2 = E(v.tau2); let y = v1; if (t >= td1) y += (v2 - v1) * (1 - Math.exp(-(t - td1) / t1)); if (t >= td2) y += (v1 - v2) * (1 - Math.exp(-(t - td2) / t2)); return y; }, per: v => E(v.td2) + 5 * E(v.tau2) },
   am: { name: "Amplitude modulation (AM)", f: [["va", "Amplitude scale", "1"], ["vo", "Carrier offset", "1"], ["mf", "Modulation frequency", "1k"], ["fc", "Carrier frequency", "20k"], ["td", "Delay", "0"]],
-    sp: v => `AM(${["va", "vo", "mf", "fc", "td"].map(k => N(v[k])).join(" ")})`, dc: () => "0",
+    // ngspice ≥ 42: AM(VO VMO VMA FM FC TD) = VO + (VMO + VMA·sin ωm·t)·sin ωc·t
+    sp: v => `AM(0 ${gx(E(v.va) * E(v.vo))} ${N(v.va)} ${N(v.mf)} ${N(v.fc)} ${E(v.td) > 0 ? N(v.td) : TD0})`, dc: () => "0",
     ev: (v, t) => t < E(v.td) ? 0 : E(v.va) * (E(v.vo) + Math.sin(2 * Math.PI * E(v.mf) * (t - E(v.td)))) * Math.sin(2 * Math.PI * E(v.fc) * (t - E(v.td))), per: v => 1 / E(v.mf) },
   fm: { name: "Frequency modulation (FM)", f: [["off", "DC offset", "0"], ["amp", "Amplitude (peak)", "1"], ["fc", "Carrier frequency", "20k"], ["mdi", "Modulation index", "5"], ["fs", "Signal frequency", "1k"]],
-    sp: v => `SFFM(${["off", "amp", "fc", "mdi", "fs"].map(k => N(v[k])).join(" ")})`, dc: v => v.off,
+    // ngspice ≥ 42: SFFM(VO VA FM MDI FC TD) — the modulating frequency comes first
+    sp: v => `SFFM(${["off", "amp", "fs", "mdi", "fc"].map(k => N(v[k])).join(" ")} ${TD0})`, dc: v => v.off,
     ev: (v, t) => E(v.off) + E(v.amp) * Math.sin(2 * Math.PI * E(v.fc) * t + E(v.mdi) * Math.sin(2 * Math.PI * E(v.fs) * t)), per: v => 1 / E(v.fs) },
   pwl: { name: "Piecewise linear (PWL)", f: [["pts", "Points (time value …)", "0 0 1u 1 2u 1 3u 0"], ["rep", "Repeat forever", "no", ["no", "yes"]]],
     sp: v => `PWL(${String(v.pts).trim().split(/[\s,;]+/).map(N).join(" ")})${v.rep === "yes" ? " r=0" : ""}`, dc: v => N(String(v.pts).trim().split(/[\s,;]+/)[1] || "0"),
     ev: (v, t) => { const a = String(v.pts).trim().split(/[\s,;]+/).map(E); const T = a[a.length - 2] || 1; if (v.rep === "yes" && t > T) t = t % T; for (let i = 2; i < a.length; i += 2) if (t <= a[i]) { const t0 = a[i - 2], v0 = a[i - 1]; return v0 + (a[i + 1] - v0) * (t - t0) / ((a[i] - t0) || 1); } return a[a.length - 1]; },
     per: v => { const a = String(v.pts).trim().split(/[\s,;]+/).map(E); return (a[a.length - 2] || 1) * (v.rep === "yes" ? 1 : 0.8); } },
+  multi: { name: "Multi-tone (mixer output, two-tone…)", f: [["off", "DC offset", "0"], ["acm", "AC analysis amplitude", "1"]], sp: () => "", dc: v => v.off, amp: v => E(v.acm),
+    ev: (v, t) => E(v.off) + mtRows(v).reduce((a, r) => a + (r.on ? mtEv(v, r, t) : 0), 0), per: v => mtSpan(v) / 2 },
   noise: { name: "White noise (TRNOISE)", f: [["na", "RMS amplitude", "10m"], ["nt", "Sample interval", "1n"]],
     sp: v => `TRNOISE(${N(v.na)} ${N(v.nt)} 0 0)`, dc: () => "0", ev: v => (Math.random() * 2 - 1) * 1.7 * E(v.na), per: v => 200 * E(v.nt) }
 };
@@ -201,6 +207,60 @@ const AMPF = { sine: v => E(v.amp), square: v => E(v.amp), triangle: v => E(v.am
   pwl: v => { const a = String(v.pts).trim().split(/[\s,;]+/).map(E).filter((_, i) => i % 2); return a.length ? Math.max(...a) - Math.min(...a) : 0; } };
 function acAmp(v) { const s = SIG[v.sig] || SIG.none; const a = s.amp ? s.amp(v) : AMPF[v.sig] ? AMPF[v.sig](v) : 0; return isFinite(a) ? a : 0; }
 const acPhase = v => v.sig === "sine" ? (E(v.phase) || 0) : 0;
+// ---------------- multi-tone source: rows t1_…, t2_… in the part's values (plain keys, so equations and sweeps work on every field)
+const MT_TYPES = [["sine", "Sine"], ["square", "Square"], ["tri", "Triangle"], ["saw", "Sawtooth"], ["am", "AM"], ["fm", "FM"]], MT_MAX = 24;
+const MT_KEYS = ["on", "t", "f", "a", "p", "m", "d"];
+const mtN = v => Math.max(0, Math.min(MT_MAX, parseInt(v.tn) || 0));
+const mtRows = v => Array.from({ length: mtN(v) }, (_, i) => { const r = { i: i + 1 }; MT_KEYS.forEach(k => r[k] = v[`t${i + 1}_${k}`]); r.on = r.on !== "0"; r.t = r.t || "sine"; return r; });
+const mtSet = (v, rows) => { Object.keys(v).forEach(k => { if (/^t\d+_/.test(k)) delete v[k]; }); v.tn = String(rows.length); rows.forEach((r, i) => MT_KEYS.forEach(k => v[`t${i + 1}_${k}`] = k === "on" ? (r.on === false || r.on === "0" ? "0" : "1") : String(r[k] ?? ""))); };
+const mtDbm = v => v.tunit === "dBm", mtLv = x => parseFloat(String(x).replace(/−/g, "-").replace(/\s*dbm$/i, ""));
+const mtDuty = r => r.t === "square" ? Math.min(99, Math.max(1, E(r.d) || 50)) / 100 : 0.5;
+// peak amplitude → amplitude of the line at the tone's own frequency (what a spectrum analyser shows)
+const mtCoef = r => r.t === "square" ? 4 / Math.PI * Math.sin(Math.PI * mtDuty(r)) : r.t === "tri" ? 8 / Math.PI ** 2 : r.t === "saw" ? 2 / Math.PI : 1;
+// EMF peak of a row; dBm = available power of its fundamental, Vpk² / (8·Rs)
+const mtAmp = (v, r) => mtDbm(v) ? Math.sqrt(8 * (E(v.rs) || 0) * 1e-3 * 10 ** (mtLv(r.a) / 10)) / mtCoef(r) : E(r.a);
+const mtPh = r => E(r.p) || 0;
+function mtEv(v, r, t) {
+  const f = E(r.f), a = mtAmp(v, r), w = 2 * Math.PI, ph = mtPh(r) / 360;
+  if (r.t === "am") return a * (1 + (E(r.d) || 0) / 100 * Math.sin(w * E(r.m) * t)) * Math.sin(w * (f * t + ph));
+  if (r.t === "fm") return a * Math.sin(w * (f * t + ph) + (E(r.d) / E(r.m) || 0) * Math.sin(w * E(r.m) * t));
+  if (r.t === "sine") return a * Math.sin(w * (f * t + ph));
+  let x = (f * t + ph) % 1; if (x < 0) x += 1;
+  return r.t === "square" ? (x < mtDuty(r) ? a : -a) : r.t === "saw" ? a * (2 * x - 1) : a * (x < .5 ? 4 * x - 1 : 3 - 4 * x);
+}
+function mtBad(v) {   // first problem of the table, or ""
+  const rows = mtRows(v), pos = x => E(x) > 0 && isFinite(E(x)); if (!rows.length) return "add at least one tone";
+  if (mtDbm(v) && !(E(v.rs) > 0)) return "levels in dBm need an internal resistance Rs (e.g. 50 Ω) — or switch the level unit to V";
+  for (const r of rows) { if (!r.on) continue; const n = `tone ${r.i}: `;
+    if (!pos(r.f)) return n + `frequency “${r.f}” is not valid`; if (!isFinite(mtDbm(v) ? mtLv(r.a) : E(r.a))) return n + `level “${r.a}” is not valid`;
+    if ((r.t === "am" || r.t === "fm") && !pos(r.m)) return n + "enter the modulation frequency"; if ((r.t === "am" || r.t === "fm") && !isFinite(E(r.d))) return n + (r.t === "am" ? "enter the modulation depth (%)" : "enter the peak deviation (Hz)"); }
+  return "";
+}
+// series string of independent sources: the named one carries DC and AC (so .dc / .noise / AC work as usual), one more per tone
+function mtLines(p, a, b, ac) {
+  const v = p.v, bad = mtBad(v); if (bad) throw new Error(`${p.ref}: ${bad}.`);
+  const nm = spName(p, "V"), src = [`DC ${gx(E(v.off) || 0)}${ac ? ` AC ${gnum(ac)} 0` : ""}`], id = [nm], W = (o, n, w) => { id.push(`${nm}_T${n}`); src.push(`DC 0 ${w}`); };
+  mtRows(v).filter(r => r.on).forEach(r => { const f = E(r.f), A = mtAmp(v, r), ph = mtPh(r), T = 1 / f;
+    if (r.t === "sine") W(r, r.i, `SIN(0 ${gx(A)} ${gx(f)} 0 0 ${gx(ph)})`);
+    else if (r.t === "am") { const m = E(r.d) / 100, fm = E(r.m); W(r, r.i, `SIN(0 ${gx(A)} ${gx(f)} 0 0 ${gx(ph)})`); W(r, r.i + "L", `SIN(0 ${gx(A * m / 2)} ${gx(f - fm)} 0 0 ${gx(ph + 90)})`); W(r, r.i + "U", `SIN(0 ${gx(A * m / 2)} ${gx(f + fm)} 0 0 ${gx(ph - 90)})`); }   // carrier and its two sidebands
+    else if (r.t === "fm") W(r, r.i, `SFFM(0 ${gx(A)} ${gx(E(r.m))} ${gx(E(r.d) / E(r.m))} ${gx(f)} ${TD0} 0 ${gx(ph)})`);
+    else { const td = -(((ph % 360) + 360) % 360) / 360 * T, e = T / 200, pul = r.t === "square" ? [-A, A, td, e, e, T * mtDuty(r) - e, T] : r.t === "saw" ? [-A, A, td, T * .998, T * .001, T * .001, T] : [-A, A, td, T * .5 * (1 - 1e-6), T * .5 * (1 - 1e-6), T * 1e-6, T];
+      W(r, r.i, `PULSE(${pul.map(gx).join(" ")})`); } });
+  return id.map((n, i) => `${n} ${i ? `${nm}_M${i}` : a} ${i < id.length - 1 ? `${nm}_M${i + 1}` : b} ${src[i]}`).join("\n");
+}
+// frequencies a source generates: f = tone and modulation frequencies (they define the common period), hi = highest line that matters
+function srcFreqs(v) {
+  const P = f => f.filter(x => x > 0 && isFinite(x)), one = f => ({ f: P([f]), hi: f });
+  if (v.sig === "multi") { const f = []; let hi = 0; mtRows(v).filter(r => r.on).forEach(r => { const f0 = E(r.f), m = E(r.m), md = r.t === "am" || r.t === "fm"; f.push(f0); if (md) f.push(m); hi = Math.max(hi, f0 + (r.t === "am" ? m : r.t === "fm" ? E(r.d) + m : 0)); }); return { f: P(f), hi }; }
+  if (["sine", "square", "triangle", "saw"].includes(v.sig)) return one(E(v.freq));
+  if (v.sig === "pulse") return one(1 / E(v.per));
+  if (v.sig === "am") return { f: P([E(v.fc), E(v.mf)]), hi: E(v.fc) + E(v.mf) };
+  if (v.sig === "fm") return { f: P([E(v.fc), E(v.fs)]), hi: E(v.fc) + (E(v.mdi) + 1) * E(v.fs) };
+  return { f: [], hi: 0 };
+}
+const mtSpan = v => { const f = [...new Set(srcFreqs(v).f)].sort((a, b) => a - b); if (!f.length) return 1; let d = f[0]; for (let i = 1; i < f.length; i++) d = Math.min(d, f[i] - f[i - 1]); return Math.min(2 / d, 60 / f[f.length - 1]); };
+const MTDEF = () => { const v = { sig: "multi", off: "0", acm: "1", rs: "50", tunit: "dBm" }; mtSet(v, [{ t: "sine", f: "100M", a: "-10", p: "0" }, { t: "sine", f: "110M", a: "-10", p: "0" }]); return v; };
+const mtDesc = (v, r) => `${fmtEng(E(r.f), "Hz", 5)}: ${mtDbm(v) ? `${+mtLv(r.a).toFixed(2)} dBm` : fmtEng(E(r.a), "V", 4)}${r.t === "sine" ? "" : " " + (MT_TYPES.find(t => t[0] === r.t) || ["", ""])[1]}`;
 const sigDefaults = () => { const o = {}; Object.values(SIG).forEach(s => s.f.forEach(([k, , d]) => { if (o[k] === undefined) o[k] = d; })); return o; };
 
 // ================================================================ part definitions
@@ -247,6 +307,7 @@ function sigSummary(v) {
   else if (v.sig === "am") L.push("AM", `Fc=${F(v.fc)}`, `Fm=${F(v.mf)}`);
   else if (v.sig === "fm") L.push("FM", `Fc=${F(v.fc)}`, `Fm=${F(v.fs)}`);
   else if (v.sig === "noise") L.push("Noise", `Vrms=${V(v.na)}`);
+  else if (v.sig === "multi") { const on = mtRows(v).filter(r => r.on); L.push(`Multi-tone (${on.length})`, ...on.slice(0, on.length > 6 ? 5 : 6).map(r => mtDesc(v, r))); if (on.length > 6) L.push(`+${on.length - 5} more`); if (E(v.off)) L.push(`Offset=${V(v.off)}`); }
   else L.push(nm);
   if (E(v.rs)) L.push(`Rs=${fmtEng(E(v.rs), "Ω", 4)}`);
   return L.join("\n");
@@ -274,9 +335,10 @@ const PDEF = {
     body: () => `<circle class="body" r="18"/><path class="body" d="M0-30V-18M0 18V30M-4-9h8M0-13v8M-4 9h8"/>`, val: p => `${fmtEng(E(p.v.dc), "V", 4)}${E(p.v.rs) ? `\nRs=${fmtEng(E(p.v.rs), "Ω", 4)}` : ""}`,
     line: (p, n) => withRs(p, n, (a, b) => `${spName(p, "V")} ${a} ${b} DC ${N(p.v.dc) || 0}`) },
   VAC: { name: "AC / signal source", pre: "V", pins: () => VERT, box: [-19, -30, 19, 30], def: { sig: "sine", acm: "1", acp: "0", rs: "0", ...sigDefaults() },
-    body: () => `<circle class="body" r="18"/><path class="body" d="M0-30V-18M0 18V30M-10 0c3.3-9 6.7-9 10 0s6.7 9 10 0M10-24h5M12.5-26.5v5"/>`, val: p => sigSummary(p.v),
+    body: p => `<circle class="body" r="18"/><path class="body" d="M0-30V-18M0 18V30M10-24h5M12.5-26.5v5${p && p.v && p.v.sig === "multi" ? "M-11 8H11M-7 8V-3M0 8V-9M7 8V0" : "M-10 0c3.3-9 6.7-9 10 0s6.7 9 10 0"}"/>`, val: p => sigSummary(p.v),
     line: (p, n, ctx) => withRs(p, n, (a, b) => { const v = p.v, s = SIG[v.sig] || SIG.none;
       if (ctx && ctx.ls && ctx.ls.src === p.ref) { const off = v.sig === "sine" ? E(v.off) || 0 : E(s.dc(v)) || 0; return `${spName(p, "V")} ${a} ${b} DC ${gnum(off)} SIN(${gnum(off)} ${gnum(ctx.ls.amp)} ${gnum(ctx.ls.f)})`; }   // large-signal drive
+      if (v.sig === "multi") return mtLines(p, a, b, acAmp(v) || (ctx && ctx.ana === "noise" ? 1 : 0));
       let l = `${spName(p, "V")} ${a} ${b} DC ${N(s.dc(v)) || 0}`; let am = acAmp(v); if (!am && ctx && ctx.ana === "noise") am = 1; if (am) l += ` AC ${gnum(am)} ${gnum(acPhase(v))}`; const f = s.sp(v); return f ? l + " " + f : l; }) },
   port: { name: "Port", pre: "PORT", pins: () => [{ x: 0, y: 0, name: "P" }], box: [-38, -10, 0, 10], def: { num: "1", z: "50" },
     body: () => `<path class="body" d="M0 0H-8M-8 0L-15-9H-38V9H-15Z"/><path class="body" d="M-38 9v6M-42 15h8M-40.5 18h5" style="stroke-width:1.4"/>`,
@@ -399,7 +461,79 @@ function mkPart(t, x, y, extra = {}) {
   if (PDEF[t].pre && !extra.ref) p.ref = nextRef(refPre(p));
   return p;
 }
-const ANA = { op: "DC operating point", dc: "DC sweep", tran: "Transient", ac: "AC analysis", noise: "Noise", ls: "Large signal (gain compression)" };
+const ANA = { op: "DC operating point", dc: "DC sweep", tran: "Transient", ac: "AC analysis", noise: "Noise", ls: "Large signal (gain compression)", spec: "Spectrum (FFT)" };
+// ---------------- spectrum: one transient, then an FFT over a whole number of periods of every tone (no leakage), or a flat-top window
+const SPEC_MAX = 400000;
+const SPEC_U = [["dBm", "Power (dBm)"], ["dBV", "Voltage, rms (dBV)"], ["Vpk", "Voltage, peak (V)"], ["Vrms", "Voltage, rms (V)"]];
+function gcdF(fs) { let g = 0; for (const f of fs) { const x = f * 1e3, r = Math.round(x); if (!(r > 0) || Math.abs(x - r) > 1e-6 * Math.max(1, x * 1e-6) || r > 9e15) return 0; let a = g, b = r; while (b) { const t = a % b; a = b; b = t; } g = a; } return g / 1e3; }
+function specPlan(g, parts = doc.parts) {
+  const s = g.set, nm = g.name, blank = k => !String(s[k] ?? "").trim(), num = (k, t) => { const v = E(s[k]); if (!(v > 0 && isFinite(v))) throw new Error(`${nm}: invalid ${t}.`); return v; };
+  const vac = parts.filter(p => p.t === "VAC" && !p.off), src = vac.map(p => srcFreqs(p.v)), lo1 = Math.min(...vac.flatMap(p => p.v.sig === "multi" ? mtRows(p.v).filter(r => r.on).map(r => E(r.f)) : [srcFreqs(p.v).hi]).filter(f => f > 0)), fs = [...new Set(src.flatMap(x => x.f))].sort((a, b) => a - b), hi = Math.max(0, ...src.map(x => x.hi));
+  if (!fs.length && (blank("fstop") || blank("df"))) throw new Error(`${nm}: no source has a repeating signal. Add a sine or multi-tone source, or set the stop frequency and the resolution.`);
+  const fstop = blank("fstop") ? (hi > 3 * lo1 ? 1.3 : 3.2) * hi : num("fstop", "stop frequency"), ppp = Math.max(20, Math.min(500, parseInt(s.ppp) || 50)), dt = Math.min(hi > 0 ? 1 / (ppp * hi) : Infinity, 1 / (12 * fstop)), flo = fs[0] || fstop / 100;
+  const st = Tm => blank("settle") ? Math.max(Tm, 20 / flo) : Math.max(Tm, num("settle", "settling time"));   // at least one window, so the last two can be compared
+  const steps = Tm => (st(Tm) + Tm) / dt; let df, coh;
+  if (!blank("df")) { df = num("df", "frequency resolution"); coh = fs.length > 0 && fs.every(f => Math.abs(f / df - Math.round(f / df)) < 1e-6 * Math.max(1, f / df * 1e-3)); }
+  else { const f0 = gcdF(fs); coh = f0 > 0 && steps(1 / f0) <= SPEC_MAX; if (coh) df = f0; else { let d = fs[0]; for (let i = 1; i < fs.length; i++) d = Math.min(d, fs[i] - fs[i - 1]); df = d / 12; } }
+  const Tm = 1 / df, n = Math.ceil(steps(Tm));
+  if (n > 1.5 * SPEC_MAX) throw new Error(`${nm}: ${(n / 1e6).toPrecision(2)} million time steps would be needed (highest tone ${fmtEng(hi || fstop, "Hz", 4)}, resolution ${fmtEng(df, "Hz", 3)}${blank("settle") ? "" : `, settling ${s.settle}`}). Use rounder tone frequencies, or set a coarser frequency resolution${blank("settle") ? "" : " or a shorter settling time"}.`);
+  return { df, coh, fstop: Math.max(fstop, df), dt, Tm, Ts: st(Tm), steps: n, fs };
+}
+const specTran = q => `.options reltol=1e-6 vntol=1e-9\n.tran ${q.dt.toExponential(6)} ${(q.Ts + q.Tm).toExponential(12)} ${Math.max(0, q.Ts - q.Tm - 2 * q.dt).toExponential(12)} ${q.dt.toExponential(6)}`;
+const specSave = map => { const v = new Set(); map.forEach(m => { const d = /^vd\(([^,]+),([^)]+)\)$/.exec(m.v); (d ? [d[1], d[2]].filter(x => x !== "0").map(x => `v(${x})`) : [m.v]).forEach(x => v.add(x)); }); return v.size ? `.save ${[...v].join(" ")}\n` : ""; };
+function fft(re, im) {   // in place, radix 2
+  const n = re.length; for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let len = 2; len <= n; len <<= 1) { const h = len >> 1, c = new Float64Array(h), s = new Float64Array(h); for (let k = 0; k < h; k++) { const a = -2 * Math.PI * k / len; c[k] = Math.cos(a); s[k] = Math.sin(a); }
+    for (let i = 0; i < n; i += len) for (let k = 0; k < h; k++) { const a = i + k, b = a + h, x = re[b] * c[k] - im[b] * s[k], y = re[b] * s[k] + im[b] * c[k]; re[b] = re[a] - x; im[b] = im[a] - y; re[a] += x; im[a] += y; } }
+}
+const FLATTOP = [0.21557895, 0.41663158, 0.277263158, 0.083578947, 0.006947368];
+// (sampled up to 8× denser than the simulator's steps, so the harmonics of sharp edges do not fold back onto the lines)
+// peak amplitude of every bin 0 … fstop over the window that ends at tEnd (bin 0 = DC value)
+function specAmp(t, y, q, tEnd) {
+  const n = t.length, N0 = 2 ** Math.ceil(Math.log2(Math.max(64, q.Tm / q.dt))), N = Math.max(N0, Math.min(N0 * 8, 2 ** 20)), re = new Float64Array(N), im = new Float64Array(N), t0 = tEnd - q.Tm, h = q.Tm / N; let j = 0;
+  for (let i = 0; i < N; i++) { const x = t0 + i * h; while (j < n - 2 && t[j + 1] <= x) j++;
+    const k = Math.max(0, Math.min(n - 4, j - 1)), a = t[j + 1] - t[j]; let v;
+    // cubic through the simulator's own points; next to a source edge (very uneven steps) linear, so the cubic cannot ring
+    const u1 = t[k + 1] - t[k], u3 = t[k + 3] - t[k + 2];
+    if (u1 < a * .15 || u3 < a * .15 || u1 > a * 6 || u3 > a * 6) v = y[j] + (y[j + 1] - y[j]) * (x - t[j]) / (a || 1e-30);
+    else { v = 0; for (let p = 0; p < 4; p++) { let w = 1; for (let r = 0; r < 4; r++) if (r !== p) w *= (x - t[k + r]) / ((t[k + p] - t[k + r]) || 1e-30); v += w * y[k + p]; } }
+    if (!q.coh) { const c = 2 * Math.PI * i / N; v *= (FLATTOP[0] - FLATTOP[1] * Math.cos(c) + FLATTOP[2] * Math.cos(2 * c) - FLATTOP[3] * Math.cos(3 * c) + FLATTOP[4] * Math.cos(4 * c)) / FLATTOP[0]; }
+    re[i] = v; }
+  fft(re, im); const M = Math.min(N / 2, Math.floor(q.fstop / q.df + 1e-6)) + 1, A = new Float64Array(M);
+  for (let i = 0; i < M; i++) A[i] = Math.hypot(re[i], im[i]) / N * (i ? 2 : 1);
+  return A;
+}
+// simulator columns → amplitude spectra, plus a check that the circuit has settled (last window against the one before it)
+function specCols(cols, map, q) {
+  const get0 = k => cols.find(c => c.name.toLowerCase() === k), get = k => get0(k) || diffCol(get0, k), t = cols[0].re, tE = t[t.length - 1], out = []; let n = 0, drift = 0;
+  map.forEach(m => { const c = get(m.v); if (!c || t.length < 8) return; const A = specAmp(t, c.re, q, tE), B = specAmp(t, c.re, q, tE - q.Tm); n = A.length; let mx = 0; for (let i = 1; i < n; i++) mx = Math.max(mx, A[i]);
+    if (mx > 1e-9) for (let i = 1; i < n; i++) if (A[i] > mx * 1e-2 && (q.coh || (A[i] >= A[i - 1] && A[i] >= (A[i + 1] || 0)))) drift = Math.max(drift, Math.abs(20 * Math.log10((B[i] || 1e-30) / A[i])));
+    out.push({ name: m.v, re: A }); });
+  const x = new Float64Array(n); for (let i = 0; i < n; i++) x[i] = i * q.df; x.snap = true;   // snap: values exist only at the bins
+  return { x, cols: [{ name: "frequency", re: x }, ...out], drift };
+}
+const specUnit = (u, cur) => ({ dBm: "dBm", dBV: cur ? "dBA" : "dBV", Vpk: cur ? "A" : "V", Vrms: cur ? "A" : "V" })[u] || "dBm";
+function specY(g, A, isI) {   // peak amplitudes → display unit
+  const u = g.set.unit || "dBm", rl = E(g.set.rl) || 50, n = A.length, y = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const r2 = A[i] * A[i] * (i ? .5 : 1); y[i] = u === "dBm" ? 10 * Math.log10(Math.max(isI ? r2 * rl : r2 / rl, 1e-40) / 1e-3) : u === "dBV" ? 10 * Math.log10(Math.max(r2, 1e-40)) : u === "Vpk" ? A[i] : Math.sqrt(r2); }
+  if (g.set.dc !== "1") y[0] = NaN;
+  return y;
+}
+const specDb = g => !/^V/.test(g.set.unit || "dBm"), specDyn = g => Math.max(10, Math.min(250, parseFloat(g.set.dyn) || 90));
+// spectral lines of a trace in view, strongest first
+function specPeaks(s, pv, g, max = 40) {
+  const x = s.run.x, y = s.y, coh = s.run.coh !== false, db = specDb(g), out = []; let mx = -Infinity; if (!y) return out;
+  for (let i = 0; i < x.length; i++) if (isFinite(y[i]) && y[i] > mx) mx = y[i];
+  const th = db ? mx - Math.min(90, specDyn(g)) : mx * 10 ** (-60 / 20);
+  for (let i = 0; i < x.length; i++) { if (!isFinite(y[i]) || y[i] < th || x[i] < pv.x0 - 1e-9 || x[i] > pv.x1 * (1 + 1e-12)) continue; if (!coh) { let top = true; for (let d = 1; d <= 4 && top; d++) if (y[i - d] > y[i] || y[i + d] >= y[i]) top = false; if (!top) continue; } out.push({ x: x[i], y: y[i], i }); }
+  return out.sort((a, b) => b.y - a.y).slice(0, max);
+}
+// markers sit on a spectral line: strongest bin within a few pixels
+function specSnap(gm, X, ss) {
+  if (gm.k !== "spec") return X; const px = gm.fx(X); let best = X, by = -Infinity, near = X, nd = Infinity;
+  ss.forEach(s => { const xs = s.run.x, y = s.y; if (!y) return; const df = xs[1] - xs[0], i0 = Math.max(0, Math.floor(gm.ix(px - 7) / df)), i1 = Math.min(xs.length - 1, Math.ceil(gm.ix(px + 7) / df)), c = Math.max(0, Math.min(xs.length - 1, Math.round(X / df))); if (Math.abs(xs[c] - X) < nd) { nd = Math.abs(xs[c] - X); near = xs[c]; } for (let i = i0; i <= i1; i++) if (Math.abs(gm.fx(xs[i]) - px) <= 7 && isFinite(y[i]) && y[i] > by) { by = y[i]; best = xs[i]; } });
+  return by > -Infinity ? best : near;
+}
 // ---------------- large signal: a transient per sweep point, fundamental and harmonics by an exact DFT over whole periods
 function lsDefaults(srcs, vps) {
   const vac = srcs.find(p => p.t === "VAC"), out = vps.find(p => /out/i.test(p.ref)) || vps[vps.length - 1], inp = vps.find(p => /^in/i.test(p.ref) && p !== out);
@@ -448,8 +582,8 @@ function newGraph(ana, name) {
   const srcs = doc ? doc.parts.filter(SRC) : [], vps = doc ? doc.parts.filter(isVProbe) : [];
   const n = doc ? doc.graphs.filter(g => g.ana === ana).length + 1 : 1;
   return {
-    id: nid(), ana, name: name || `${ana === "ls" ? "Large signal" : ANA[ana].replace(" analysis", "")} ${n}`,
-    set: { ls: lsDefaults(srcs, vps), tran: { tstop: "1m", tmax: "" }, ac: { fstart: "1", fstop: "100M", ppd: "50" }, dc: { src: srcs[0]?.ref || "", start: "0", stop: "5", step: "10m" }, noise: { src: (srcs.find(p => p.t === "VAC") || srcs[0])?.ref || "", out: vps[vps.length - 1]?.id || "", fstart: "10", fstop: "100M", ppd: "20", temp: "16.85", nfrs: "", nout: "" } }[ana] || {},
+    id: nid(), ana, name: name || `${ana === "ls" ? "Large signal" : ana === "spec" ? "Spectrum" : ANA[ana].replace(" analysis", "")} ${n}`,
+    set: { ls: lsDefaults(srcs, vps), tran: { tstop: "1m", tmax: "" }, ac: { fstart: "1", fstop: "100M", ppd: "50" }, dc: { src: srcs[0]?.ref || "", start: "0", stop: "5", step: "10m" }, spec: { fstop: "", df: "", settle: "", ppp: "50", unit: "dBm", rl: "50", dyn: "90", dc: "", lab: "1" }, noise: { src: (srcs.find(p => p.t === "VAC") || srcs[0])?.ref || "", out: vps[vps.length - 1]?.id || "", fstart: "10", fstop: "100M", ppd: "20", temp: "16.85", nfrs: "", nout: "" } }[ana] || {},
     probes: ana === "noise" || ana === "op" || ana === "ls" ? [] : doc ? doc.parts.filter(isProbe).map(p => p.id) : [],
     sp: ana === "ac" && doc ? (n => n >= 2 ? ["S11", "S21"] : n === 1 ? ["S11"] : [])(doc.parts.filter(p => p.t === "port").length) : [],
     ref: "", disp: "dbphase", hidden: ana === "ls" ? ["ph"] : [], cur: [], ui: {}, multi: { mode: "off", step: { pid: "", key: "value", vals: "" }, mc: { n: "30", dist: "gauss" } }
@@ -589,7 +723,7 @@ function eqTable(parts = doc.parts) {
 }
 let eqC = { rev: -2 };
 const eqNow = () => { if (eqC.rev !== circuitRev || eqC.doc !== doc) eqC = { rev: circuitRev, doc, t: eqTable() }; return eqC.t; };
-const EQSKIP = new Set(["model", "sig", "name", "text", "lib", "pts", "rep", "eqn", "pwr", "color", "fill", "frame", "bold", "italic", "size", "num", "ox", "oy"]);
+const EQSKIP = new Set(["model", "sig", "name", "text", "lib", "pts", "rep", "eqn", "pwr", "color", "fill", "frame", "bold", "italic", "size", "num", "ox", "oy", "tn", "tunit"]);
 const plainNum = t => /^[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[A-Za-zΩµ]*$/.test(t);
 function eqValue(str, vars) {
   const t = String(str ?? "").trim(); if (!t || plainNum(t) || !/[A-Za-z_]/.test(t)) return null;
@@ -599,7 +733,7 @@ function eqValue(str, vars) {
 function eqSubst(parts, vars) {
   if (!vars.size) return parts;
   return parts.map(p => { if (p.t === "note" || !p.v) return p; let nv = null;
-    for (const [k, val] of Object.entries(p.v)) { if (EQSKIP.has(k) || typeof val !== "string") continue; const r = eqValue(val, vars); if (r !== null) (nv ||= { ...p.v })[k] = String(gnum(r)); }
+    for (const [k, val] of Object.entries(p.v)) { if (EQSKIP.has(k) || /^t\d+_(t|on)$/.test(k) || typeof val !== "string") continue; const r = eqValue(val, vars); if (r !== null) (nv ||= { ...p.v })[k] = gx(r); }
     return nv ? { ...p, v: nv } : p; });
 }
 // values that look like a variable but have no equation behind them
@@ -609,6 +743,7 @@ function eqMissing(parts, vars) {
     keys.forEach(k => { const t = String(p.v[k] ?? "").trim(); if (t && !plainNum(t) && /^[{(]?[A-Za-z_]/.test(t)) { const ids = (t.match(/[A-Za-z_][A-Za-z0-9_]*/g) || []).filter(x => !(x.toLowerCase() in EQFN) && !(x.toLowerCase() in EQK) && !vars.has(x.toLowerCase())); if (ids.length) out.push(`${p.ref || p.v.name}: “${t}” — no equation defines ${ids[0]}. Add an equation block (toolbar) with ${ids[0]} = …`); } }); });
   return out;
 }
+const eqV = v => { const t = eqNow(); return t.vars.size ? eqSubst([{ t: "VAC", v }], t.vars)[0].v : v; };   // a source's values with the equation variables filled in
 const eqShow = p => { const t = eqNow(); return t.vars.size ? eqSubst([p], t.vars)[0] : p; };
 function eqnDialog(n) {
   const help = `<div class="note">One variable per line: <code>name = value</code> or an expression — <code>cap = 10n</code>, <code>rf = 249</code>, <code>rg = rf/9</code>, <code>f0 = 1/(2*pi*sqrt(lval*cap))</code>. Then type the name as a part's value (C = <code>cap</code>, or <code>2*cap</code>). Suffixes T G M(eg) k m u n p f; functions sqrt abs exp ln log10 sin cos min max db. <code>//</code> starts a comment. Variables can be swept in an analysis's Parameter sweep.</div>`;
@@ -686,8 +821,11 @@ function anaLine(g) {
   switch (g.ana) {
     case "op": return ".op";
     case "ls": return lsTran(g);
+    case "spec": return g._plan ? specSave(g._smap || []) + specTran(g._plan) : "";
     case "dc": { const p = srcPart(s.src); return `.dc ${p ? srcElem(p) : s.src} ${N(s.start)} ${N(s.stop)} ${N(s.step)}`; }
-    case "tran": return `.tran ${(E(s.tstop) / 2000).toExponential(3)} ${N(s.tstop)}${s.tmax ? " 0 " + N(s.tmax) : ""}`;
+    case "tran": { const T = E(s.tstop), hi = Math.max(0, ...doc.parts.filter(p => p.t === "VAC" && !p.off && p.v.sig === "multi").map(p => srcFreqs(p.v).hi));   // multi-tone: at least 25 points per period of the highest tone (up to 400 000 points)
+      const mt = !s.tmax && hi > 0 && T * hi * 25 > 2000 ? Math.max(1 / (25 * hi), T / SPEC_MAX) : 0;
+      return mt ? `.tran ${mt.toExponential(4)} ${N(s.tstop)} 0 ${mt.toExponential(4)}` : `.tran ${(T / 2000).toExponential(3)} ${N(s.tstop)}${s.tmax ? " 0 " + N(s.tmax) : ""}`; }
     case "ac": return `.ac dec ${parseInt(s.ppd) || 50} ${N(s.fstart)} ${N(s.fstop)}`;
     case "noise": { const p = srcPart(s.src), pr = doc.parts.find(q => q.id === s.out); const ov = pr && isVProbe(pr) ? probeSpice(pr) || "v(0)" : "v(0)"; return `${isFinite(E(s.temp)) && String(s.temp ?? "").trim() !== "" ? `.options temp=${gnum(E(s.temp))}\n` : ""}.noise ${ov} ${p ? srcElem(p) : s.src} dec ${parseInt(s.ppd) || 20} ${N(s.fstart)} ${N(s.fstop)}`; }
   }
@@ -744,8 +882,10 @@ function buildNetlist0(g) {
   const warns = [...nt.warn];
   nt.pinCount.forEach((n, r) => { if (n === 1 && nt.nameOf(r) !== "0") warns.push(`Net ${nt.nameOf(r)} has a single connection (floating pin?)`); });
   const fl = dcFloating(lines); if (fl.length) { lines.push("* nodes with no DC path to ground (floating pins / capacitor-only nets): 1 TΩ to ground keeps the matrix solvable", ...fl.map((n, i) => `RFLT${i} ${n} 0 1e12`)); warns.push(`No DC path to ground: ${fl.join(", ")} (tied to ground through 1 TΩ)`); }
+  if (g.ana === "spec") { try { const tm = traceMap(g); g = { ...g, _plan: specPlan(g), _smap: tm.map }; } catch (e) { errs.push(e.message); } }
+  if (g.ana === "tran" && !g.set.tmax) doc.parts.filter(p => p.t === "VAC" && !p.off && p.v.sig === "multi").forEach(p => { const hi = srcFreqs(p.v).hi, n = E(g.set.tstop) * hi; if (n * 10 > SPEC_MAX) warns.push(`${p.ref}: ${Math.round(n).toLocaleString("en-US")} periods of ${fmtEng(hi, "Hz", 4)} fit in the stop time — too many to resolve; use a shorter stop time.`); });
   const txt = ["* TunaSimLab netlist", ...lines, ...ctx.defs, ...[...ctx.models.values()].map(m => m.trim()), anaLine(g), ".end"].join("\n");
-  return { txt, errs, warns };
+  return { txt, errs, warns, plan: g._plan };
 }
 const portList = () => doc.parts.filter(p => p.t === "port" && !p.off).sort((a, b) => (+a.v.num) - (+b.v.num));
 // which port has to be the source for each simulation of an AC graph (S-parameters need one run per driven port)
@@ -808,6 +948,7 @@ function traceMap(g) {
   });
   if (g.ana === "ac") { const ports = portList(); (g.sp || []).forEach(sp => { const m = /^S(\d)(\d)$/.exec(sp); if (!m) return; const pi = ports.find(p => +p.v.num === +m[1]), pj = ports.find(p => +p.v.num === +m[2]); if (!pi || !pj) { warn.push(`${sp}: port ${pi ? m[2] : m[1]} is not on the schematic.`); return; }
     const ni = nt.nameOf(nt.rootOfPin(pi.id, 0)).toLowerCase(); map.push({ pid: sp, label: sp, v: `s:${m[1]}:${m[2]}:${ni}:${E(pi.v.z) || 50}:${E(pj.v.z) || 50}`, u: "", drive: +m[2] }); }); }
+  if (g.ana === "spec") map.forEach(m => { m.u = specUnit(g.set.unit || "dBm", m.v.startsWith("i(")); });
   const rp = doc.parts.find(q => q.id === g.ref && isVProbe(q));
   return { map, warn, refV: g.ana === "ac" && rp ? probeV(rp, nt) : null, refLabel: rp ? rp.ref : "" };
 }
@@ -815,7 +956,7 @@ function traceMap(g) {
 // ================================================================ multi-run
 const TOLDEF = { R: 1, C: 5, L: 5 };
 const SWEEPK = { R: [["value", "Resistance"]], C: [["value", "Capacitance"]], L: [["value", "Inductance"]], VDC: [["dc", "DC voltage"]], VAC: [["amp", "Amplitude"], ["acm", "AC amplitude (type None)"], ["freq", "Frequency"], ["off", "DC offset"]], I: [["dc", "DC current"]], opamp: [["gbw", "GBW"], ["a0", "DC gain"]], Q: [["model", "Model"]], M: [["model", "Model"]], D: [["model", "Model"]], J: [["model", "Model"]] };
-const sweepKeys = p => isEqn(p) ? eqTable([p]).defs.map(d => ["eq:" + d.name, d.raw]) : isPwr(p) ? [["dc", "DC voltage"]] : SWEEPK[p.t] || null;
+const sweepKeys = p => p.t === "VAC" && p.v.sig === "multi" ? [...mtRows(p.v).flatMap(r => [[`t${r.i}_a`, `Tone ${r.i} level (${mtDbm(p.v) ? "dBm" : "V"})`], [`t${r.i}_f`, `Tone ${r.i} frequency`]]), ["off", "DC offset"]] : isEqn(p) ? eqTable([p]).defs.map(d => ["eq:" + d.name, d.raw]) : isPwr(p) ? [["dc", "DC voltage"]] : SWEEPK[p.t] || null;
 function parseVals(s) {
   const t = String(s || "").trim().split(/[\s,;]+/).filter(Boolean);
   if (!t.length) return [];
@@ -863,6 +1004,7 @@ const ICON = {
   noise: '<svg width="15" height="15" viewBox="0 0 20 20"><path d="M2 12l2-4 2 6 2-8 2 7 2-5 2 6 2-3 2 2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>',
   dc: '<svg width="15" height="15" viewBox="0 0 20 20"><path d="M2 17C8 17 10 3 18 3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
   ls: '<svg width="15" height="15" viewBox="0 0 20 20"><path d="M2 17L11 8C13 6 15 5.2 18 5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M11 8L17 2" fill="none" stroke="currentColor" stroke-width="1.1" stroke-dasharray="1.6 1.8"/></svg>',
+  spec: '<svg width="15" height="15" viewBox="0 0 20 20"><path d="M2 17H18M4.5 17V9M8 17V13M11.5 17V3M15 17V11" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
   op: '<svg width="15" height="15" viewBox="0 0 20 20"><rect x="3" y="4" width="14" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M6 8h8M6 12h5" stroke="currentColor" stroke-width="1.5"/></svg>'
 };
 const tabIcon = id => id === "sch" ? ICON.sch : ICON[(gById(id) || {}).ana] || "";
@@ -1146,7 +1288,7 @@ function changePart(ids) {
   partsBrowser("", { ids, start, what: ids.length > 1 ? `${ids.length} parts` : p.ref || (e ? e.name : PDEF[p.t].name) });
 }
 function replaceWith(ids, t, opts) {
-  const [, ty, ln] = t.split(":"); if (!PDEF[ty] || ["note", "label", "gnd", "vprobe", "dprobe", "iprobe", "pwr", "eqn"].includes(ty)) { toast("That can't replace a part — pick a component.", true); return; }
+  let [, ty, ln] = t.split(":"); if (ty === "mtone") { ty = "VAC"; opts = { ...opts, v: MTDEF() }; } if (!PDEF[ty] || ["note", "label", "gnd", "vprobe", "dprobe", "iprobe", "pwr", "eqn"].includes(ty)) { toast("That can't replace a part — pick a component.", true); return; }
   snap(); let n = 0; const moved = [];
   ids.forEach(id => {
     const i = doc.parts.findIndex(q => q.id === id); if (i < 0) return; const o = doc.parts[i];
@@ -1168,7 +1310,7 @@ function setTool(t, opts = {}) {
   if (t.startsWith("place:")) {
     const [, ty, ln] = t.split(":");
     ghost = ty === "lib" ? { ...mkPart("lib", 0, 0, { lib: ln }), id: "ghost" } : ty === "pwr" ? { ...mkPart("label", 0, 0, { v: { name: pwrAuto(lastPwr), dc: lastPwr, pwr: "1" } }), id: "ghost" }
-      : ty === "eqn" ? { ...mkPart("note", 0, 0, { v: { ...PDEF.note.def, eqn: "1", text: "cap = 10n", size: "12" } }), id: "ghost" } : { ...mkPart(ty, 0, 0, opts.v ? { v: opts.v } : {}), id: "ghost" };
+      : ty === "mtone" ? { ...mkPart("VAC", 0, 0, { v: MTDEF() }), id: "ghost" } : ty === "eqn" ? { ...mkPart("note", 0, 0, { v: { ...PDEF.note.def, eqn: "1", text: "cap = 10n", size: "12" } }), id: "ghost" } : { ...mkPart(ty, 0, 0, opts.v ? { v: opts.v } : {}), id: "ghost" };
     if (lastMouse) { ghost.x = sn(lastMouse[0]); ghost.y = sn(lastMouse[1]); }
   }
   $$("[data-tool]").forEach(b => b.setAttribute("aria-pressed", b.dataset.tool === t ? "true" : "false"));
@@ -1764,7 +1906,63 @@ function toast(msg, bad = false) { const t = $("#toast"); t.textContent = msg; t
 async function copyText(s, ok = "Copied.") { try { await navigator.clipboard.writeText(s); toast(ok); } catch { toast("Clipboard blocked — select the text and copy it.", true); } }
 
 // ================================================================ properties dialog
+const engIn = f => { const t = [[1e9, "G"], [1e6, "M"], [1e3, "k"]].find(u => f >= u[0]); return t ? `${+(f / t[0]).toPrecision(9)}${t[1]}` : String(+f.toPrecision(9)); };
+// table of tones in the source's properties
+function mtHTML(v) {
+  const u = mtDbm(v) ? "dBm" : "V", inp = (k, i, val, lab, ph = "", dis) => `<input data-k="v.t${i}_${k}" value="${esc(val ?? "")}" placeholder="${esc(ph)}" aria-label="Tone ${i} ${lab}" spellcheck="false" autocomplete="off"${dis ? " disabled" : ""}>`;
+  const rows = mtRows(v).map(r => { const md = r.t === "am" || r.t === "fm", sq = r.t === "square", i = r.i;
+    return `<div class="mtr${r.on ? "" : " off"}"><label class="mtc" title="Tone on / off"><input type="checkbox" data-mton="${i}" aria-label="Tone ${i} on"${r.on ? " checked" : ""}><input type="hidden" data-k="v.t${i}_on" value="${r.on ? "1" : "0"}"></label>
+      <select data-k="v.t${i}_t" data-mtt="${i}" aria-label="Tone ${i} type">${MT_TYPES.map(([a, b]) => `<option value="${a}"${a === r.t ? " selected" : ""}>${b}</option>`).join("")}</select>
+      ${inp("f", i, r.f, "frequency", "2.4G")}${inp("a", i, r.a, "level", mtDbm(v) ? "-10" : "100m")}${inp("p", i, r.p, "phase", "0")}
+      ${md ? inp("m", i, r.m, "modulation frequency", "mod. freq.") : `<span class="mtx">–</span><input type="hidden" data-k="v.t${i}_m" value="${esc(r.m ?? "")}">`}
+      ${md || sq ? inp("d", i, r.d, r.t === "am" ? "depth %" : r.t === "fm" ? "peak deviation" : "duty %", r.t === "am" ? "depth %" : r.t === "fm" ? "deviation Hz" : "duty 50 %") : `<span class="mtx">–</span><input type="hidden" data-k="v.t${i}_d" value="${esc(r.d ?? "")}">`}
+      <button type="button" class="mtd" data-mtdel="${i}" title="Remove this tone" aria-label="Remove tone ${i}">×</button></div>`; }).join("");
+  return `<input type="hidden" data-k="v.tn" value="${mtN(v)}"><div class="mt"><div class="mtr mth"><span>On</span><span>Type</span><span>Frequency (Hz)</span><span><select data-k="v.tunit" id="mtU" aria-label="Level unit"><option value="V"${u === "V" ? " selected" : ""}>Level (V peak)</option><option value="dBm"${u === "dBm" ? " selected" : ""}>Level (dBm)</option></select></span><span>Phase (°)</span><span>Mod. freq. (Hz)</span><span>Depth % / dev. Hz / duty %</span><span></span></div>${rows}</div>
+    <div class="mtb"><button type="button" class="btn" data-mtadd>+ Add tone</button><span class="note" id="mtMsg"></span></div>
+    <details class="more" id="mtMix"><summary>Fill in as a mixer output…</summary><div class="cols2" style="margin-top:8px">${row("Input frequency (RF or IF)", "mx.fr", v.mx_fr ?? "2.4G")}${row("LO frequency", "mx.fl", v.mx_fl ?? "2.3G")}${row("Input power (dBm)", "mx.pr", v.mx_pr ?? "-10")}${row("LO power (dBm)", "mx.pl", v.mx_pl ?? "7")}${row("Conversion loss (dB)", "mx.cl", v.mx_cl ?? "7")}${row("LO → output isolation (dB)", "mx.il", v.mx_il ?? "30")}${row("Input → output isolation (dB)", "mx.ir", v.mx_ir ?? "25")}<div class="row"><label></label><button type="button" class="btn" data-mtmix>Fill the table</button></div></div><div class="note">Writes four tones: the difference and the sum at input power − conversion loss, plus the LO and input leakage. Take the numbers from your mixer's datasheet; negative loss = conversion gain. It replaces the rows above.</div></details>
+    <div class="cols2">${row("DC offset", "v.off", v.off ?? "0")}${row("AC analysis amplitude", "v.acm", v.acm ?? "1", "1 = read gain in dB")}</div>
+    <div class="note">V = open-circuit (EMF) peak. dBm = power each tone delivers into a matched load, Vpk² / (8·Rs); for square, triangle and sawtooth it is the power of the fundamental. Look at the result with <b>Simulate → Spectrum (FFT)</b>.</div>`;
+}
+function bindMt(tmp) {
+  const bd = $(".bd", dlg), redraw = () => drawSigFields(tmp);
+  bd.addEventListener("click", e => {
+    const add = e.target.closest("[data-mtadd]"), del = e.target.closest("[data-mtdel]"), mix = e.target.closest("[data-mtmix]"); if (!add && !del && !mix) return;
+    readInto(tmp); const rows = mtRows(tmp);
+    if (add) { if (rows.length >= MT_MAX) { toast(`At most ${MT_MAX} tones.`, true); return; } const l = rows[rows.length - 1]; let f = l && E(l.f) > 0 ? E(l.f) : 1e8; const step = rows.length > 1 ? E(l.f) - E(rows[rows.length - 2].f) : f * .1; f = step > 0 ? f + step : f * 1.1; rows.push({ t: "sine", f: engIn(f), a: l ? l.a : mtDbm(tmp) ? "-10" : "100m", p: "0" }); mtSet(tmp, rows); redraw(); dlg.querySelector(`[data-k="v.t${rows.length}_f"]`)?.select(); return; }
+    if (del) { rows.splice(+del.dataset.mtdel - 1, 1); mtSet(tmp, rows); redraw(); return; }
+    const k = readK(), g = n => parseFloat(String(k["mx." + n]).replace(/−/g, "-")), fr = E(k["mx.fr"]), fl = E(k["mx.fl"]), bad = ["pr", "pl", "cl", "il", "ir"].some(n => !isFinite(g(n)));
+    if (!(fr > 0 && fl > 0) || fr === fl || bad) { toast(fr === fl ? "Input and LO frequency are the same." : "Check the mixer values.", true); return; }
+    ["fr", "fl", "pr", "pl", "cl", "il", "ir"].forEach(n => tmp["mx_" + n] = String(k["mx." + n]).trim());
+    if (!(E(tmp.rs) > 0)) tmp.rs = "50"; tmp.tunit = "dBm"; const d = x => String(+x.toFixed(2));
+    mtSet(tmp, [{ f: Math.abs(fr - fl), a: g("pr") - g("cl") }, { f: Math.min(fr, fl), a: fr < fl ? g("pr") - g("ir") : g("pl") - g("il") }, { f: Math.max(fr, fl), a: fr < fl ? g("pl") - g("il") : g("pr") - g("ir") }, { f: fr + fl, a: g("pr") - g("cl") }].map(r => ({ t: "sine", f: engIn(+r.f.toPrecision(12)), a: d(r.a), p: "0" })));
+    const rs = dlg.querySelector("[data-k='v.rs']"); if (rs) rs.value = tmp.rs; redraw();
+  });
+  bd.addEventListener("change", e => {
+    if (e.target.dataset.mton) { e.target.parentElement.querySelector("[type=hidden]").value = e.target.checked ? "1" : "0"; readInto(tmp); redraw(); return; }
+    if (e.target.dataset.mtt) { readInto(tmp); const i = e.target.dataset.mtt, t = e.target.value; tmp[`t${i}_d`] = t === "square" ? "50" : t === "am" ? "50" : t === "fm" ? engIn((E(tmp[`t${i}_f`]) || 1e8) / 100) : ""; tmp[`t${i}_m`] = t === "am" || t === "fm" ? (E(tmp[`t${i}_m`]) > 0 ? tmp[`t${i}_m`] : engIn((E(tmp[`t${i}_f`]) || 1e8) / 50)) : ""; redraw(); return; }
+    if (e.target.id === "mtU") {   // keep the physical levels when the unit changes
+      const to = e.target.value; e.target.value = to === "dBm" ? "V" : "dBm"; readInto(tmp); const rows = mtRows(tmp);
+      if (!(E(tmp.rs) > 0)) { tmp.rs = "50"; const rs = dlg.querySelector("[data-k='v.rs']"); if (rs) rs.value = "50"; toast("Rs set to 50 Ω — levels in dBm need a source resistance."); }
+      rows.forEach(r => { const a = mtAmp(tmp, r); if (!(a > 0)) return; const w = a * mtCoef(r); r.a = to === "dBm" ? String(+(10 * Math.log10(w * w / (8 * E(tmp.rs)) / 1e-3)).toFixed(2)) : fmtIn(a); });
+      tmp.tunit = to; mtSet(tmp, rows); redraw(); }
+  });
+}
+const fmtIn = v => { const t = [[1, ""], [1e-3, "m"], [1e-6, "u"], [1e-9, "n"]].find(u => v >= u[0]) || [1e-9, "n"]; return `${+(v / t[0]).toPrecision(5)}${t[1]}`; };
+// preview of a multi-tone source: its lines, and two beats of the waveform
+function mtPreview(v) {
+  const bad = mtBad(v), rows = mtRows(v).filter(r => r.on); if (bad) return `<div class="note err">${esc(bad[0].toUpperCase() + bad.slice(1))}.</div>`; if (!rows.length) return `<div class="note">Every tone is switched off.</div>`;
+  const db = mtDbm(v), W = 700, H = 118, ln = [];
+  rows.forEach(r => { const f = E(r.f), a = mtAmp(v, r) * mtCoef(r); ln.push([f, a, 1]); if (r.t === "am") { const m = E(r.d) / 200; if (m > 0) ln.push([f - E(r.m), a * m], [f + E(r.m), a * m]); } });
+  const L = ln.map(([f, a, m]) => [f, 20 * Math.log10(Math.max(a, 1e-15)), a, m]), hi = Math.max(...L.map(x => x[1])), lo = Math.min(Math.max(hi - 90, Math.min(...L.map(x => x[1]))), hi) - 12, fx1 = Math.max(...L.map(x => x[0])) * 1.12, X = f => 8 + f / fx1 * (W - 16), Y = d => H - 18 - (Math.max(d, lo) - lo) / (hi - lo) * (H - 52), used = [];
+  const st = L.sort((a, b) => b[1] - a[1]).map(([f, d, a, m]) => { const x = X(f), y = Y(d), t1 = fmtEng(f, "Hz", 5), t2 = db ? `${(10 * Math.log10(a * a / (8 * E(v.rs)) / 1e-3)).toFixed(1)} dBm` : fmtEng(a, "V", 3), w = Math.max(t1.length, t2.length) * 6.2, tx = Math.max(w / 2 + 2, Math.min(W - w / 2 - 2, x)), b = [tx - w / 2, y - 30, tx + w / 2, y - 2], hit = q => used.some(z => q[0] < z[2] && q[2] > z[0] && q[1] < z[3] && q[3] > z[1]), ok = m && !hit(b), w2 = (t1.length + t2.length + 2) * 6.2, b2 = [x + 7, y - 6, x + 7 + w2, y + 8], side = m && !ok && b2[2] < W && !hit(b2) && !L.some(q => X(q[0]) > b2[0] && X(q[0]) < b2[2] && Y(q[1]) < b2[3]); if (ok) used.push(b); else if (side) used.push(b2);
+    return `<path d="M${x.toFixed(1)} ${H - 18}V${y.toFixed(1)}" stroke="var(--acc)" stroke-width="2.4"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="var(--acc)"/>${ok ? `<text x="${tx.toFixed(1)}" y="${(y - 18).toFixed(1)}">${esc(t1)}</text><text x="${tx.toFixed(1)}" y="${(y - 6).toFixed(1)}" class="b">${esc(t2)}</text>` : side ? `<text x="${(x + 7).toFixed(1)}" y="${(y + 4).toFixed(1)}" style="text-anchor:start">${esc(t1)} <tspan class="b" font-weight="600" fill="var(--acc)">${esc(t2)}</tspan></text>` : ""}`; }).join("");
+  const T = mtSpan(v), n = 1400, ys = Array.from({ length: n + 1 }, (_, i) => SIG.multi.ev(v, T * i / n)), mx = Math.max(...ys), mn = Math.min(...ys), h2 = 74, r = (mx - mn) * .55 || 1, mid = (mx + mn) / 2;
+  return `<svg class="mtp" viewBox="0 0 ${W} ${H}" role="img" aria-label="Spectrum of the source"><path d="M8 ${H - 18}H${W - 8}" stroke="var(--line2)"/><text x="8" y="${H - 5}" text-anchor="start" class="m">0 Hz</text><text x="${W - 8}" y="${H - 5}" style="text-anchor:end" class="m">${esc(fmtEng(fx1, "Hz", 3))}</text>${st}</svg>
+    <svg class="mtp" viewBox="0 0 ${W} ${h2}" role="img" aria-label="Waveform of the source" style="margin-top:6px"><path d="${ys.map((y, i) => `${i ? "L" : "M"}${(i / n * W).toFixed(1)} ${(h2 / 2 - (y - mid) / r * h2 / 2).toFixed(1)}`).join("")}" fill="none" stroke="var(--acc)" stroke-width="1.2" stroke-linejoin="round"/></svg>
+    <div class="note">Open-circuit waveform, ${fmtEng(T, "s", 3)} shown · peak ${fmtEng(Math.max(Math.abs(mx), Math.abs(mn)), "V", 3)}</div>`;
+}
 function wavePreview(v) {
+  if (v.sig === "multi") return mtPreview(eqV(v));
   const s = SIG[v.sig]; if (!s || !s.ev) return `<div class="note">This source only produces a value in DC and AC (small-signal) analyses.</div>`;
   let per; try { per = s.per(v); } catch { per = 1; }
   if (!(per > 0) || !isFinite(per)) return "";
@@ -1799,19 +1997,22 @@ function propsDialog(p) {
     userDevs().forEach(d => { if (kinds.includes(d.d)) opts.push(d.n); }); for (const d of DEV.values()) if (kinds.includes(d.d)) opts.push(d.n);
     body = nameRow + row("Model", "v.model", p.v.model, "", 'list="devlist"') + `<datalist id="devlist">${opts.map(o => `<option value="${esc(o)}">`).join("")}</datalist><div id="devinfo"></div><div class="note">Type to pick from ${opts.length.toLocaleString("en-US")} models, or browse them in the Parts library.</div>`;
   }
-  if (p.t === "VAC") body = nameRow + `<fieldset class="fs"><legend>Signal</legend>${srow("Signal type", "v.sig", tmp.sig, Object.entries(SIG).map(([k, s]) => [k, s.name]))}<div id="sigf"></div><div id="sigprev"></div><div class="note">One amplitude for every analysis: transient uses the waveform, AC (small signal) drives with the same amplitude${""} — use a reference probe on the graph to read gain.</div></fieldset>` +
+  if (p.t === "VAC") body = nameRow + `<fieldset class="fs"><legend>Signal</legend>${srow("Signal type", "v.sig", tmp.sig, Object.entries(SIG).map(([k, s]) => [k, s.name]))}<div id="sigf"></div><div id="sigprev"></div><div class="note" id="sigNote">One amplitude for every analysis: transient uses the waveform, AC (small signal) drives with the same amplitude${""} — use a reference probe on the graph to read gain.</div></fieldset>` +
     `<fieldset class="fs"><legend>Source impedance</legend>${row("Internal resistance Rs (Ω)", "v.rs", tmp.rs ?? "0", "0 = ideal; 50 for an RF generator")}<div class="note">Rs sits in series with the source in every analysis. For a 50 Ω port with S-parameters use the Port symbol.</div></fieldset>`;
   if (p.t === "lib") {
     const e = libGet(p.lib);
     body = nameRow + (e && libVal(e) ? `<div class="row"><label>Value</label><input value="${esc(libVal(e))}" readonly disabled title="Set by the part number — pick another part to change it"></div><label class="chk" style="display:flex;gap:6px;align-items:center;margin:2px 0 8px"><input type="checkbox" id="pnShow"${pnShown(p) ? " checked" : ""}> Show the part number on the schematic</label>` : "") + (e ? `<div class="note">${esc((e.maker ? e.maker + " · " : "") + (e.desc || ""))}</div><div class="note">Pins: ${libPins(e).map(q => `<b>${esc(q.name)}</b>`).join(" · ")}</div>${e.notes ? `<div class="note">${esc(e.notes)}</div>` : ""}<details class="more"><summary>Model text (${esc(e.source || "user")})</summary><pre style="max-height:260px;overflow:auto;font-size:11px;margin-top:8px">${esc(modelText(e) || "(model text is loading…)")}</pre></details>` : `<div class="note err">Model not found in the library.</div>`);
   }
   openDlg({ title, body, buttons: [{ label: "Delete", cls: "dng", act: () => { sel = new Set([p.id]); delSel(); } }, ...(canChange(p) ? [{ label: "Change part…", act: () => { setTimeout(() => changePart([p.id])); } }] : []), { label: "Cancel" }, { label: "OK", cls: "pri", act: () => applyProps(p, tmp) }] });
-  if (p.t === "VAC") { drawSigFields(tmp); dlg.querySelector("[data-k='v.sig']").addEventListener("change", e => { readInto(tmp); tmp.sig = e.target.value; drawSigFields(tmp); }); $(".bd", dlg).addEventListener("input", () => { readInto(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); }); }
+  if (p.t === "VAC") { let sig0 = tmp.sig; bindMt(tmp); drawSigFields(tmp); dlg.querySelector("[data-k='v.sig']").addEventListener("change", e => { const was = sig0; sig0 = e.target.value; readInto(tmp); tmp.sig = e.target.value;
+    if (tmp.sig === "multi" && !mtN(tmp)) { const f = was === "sine" && E(tmp.freq) > 0 ? E(tmp.freq) : 1e8, a = was === "sine" && E(tmp.amp) > 0 ? tmp.amp : "100m"; tmp.tunit = "V"; tmp.acm = "1"; mtSet(tmp, [{ t: "sine", f: engIn(f), a, p: "0" }, { t: "sine", f: engIn(f * 1.1), a, p: "0" }]); }
+    drawSigFields(tmp); }); $(".bd", dlg).addEventListener("input", () => { readInto(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); }); }
   if (["D", "Q", "M", "J"].includes(p.t)) { const inp = dlg.querySelector("[data-k='v.model']"), upd = () => { const e = devGet(inp.value); $("#devinfo", dlg).innerHTML = e ? `<div class="note"><b>${esc(e.s || DEVNAME[e.d])}</b>${e.f ? " · " + esc(e.f) : ""}</div><details class="more"><summary>Model line</summary><pre style="font-size:11px;margin-top:6px">${esc(e.m)}</pre></details>` : `<div class="note err">“${esc(inp.value)}” not found.</div>`; }; upd(); inp.addEventListener("input", upd); }
 }
 function readInto(tmp) { $$("[data-k^='v.']", dlg).forEach(el => { tmp[el.dataset.k.slice(2)] = el.value; }); }
 function drawSigFields(tmp) {
-  const s = SIG[tmp.sig] || SIG.none;
+  const s = SIG[tmp.sig] || SIG.none; dlg.classList.toggle("mt", tmp.sig === "multi"); { const nt = $("#sigNote", dlg); if (nt) nt.hidden = tmp.sig === "multi"; }
+  if (tmp.sig === "multi") { $("#sigf", dlg).innerHTML = mtHTML(tmp); $("#sigprev", dlg).innerHTML = wavePreview(tmp); return; }
   $("#sigf", dlg).innerHTML = `<div class="cols2">${s.f.map(([k, l, d, opts]) => opts ? srow(l, "v." + k, tmp[k] ?? d, opts.map(o => [o, o])) : row(l, "v." + k, tmp[k] ?? d)).join("")}</div>`;
   $("#sigprev", dlg).innerHTML = wavePreview(tmp);
 }
@@ -1824,6 +2025,7 @@ function applyProps(p, tmp) {
     if (doc.parts.some(q => q !== p && q.ref && q.ref.toLowerCase() === r.toLowerCase())) { toast(`“${r}” is already used.`, true); return false; }
   }
   if (p.t === "port") { const n = parseInt(k["v.num"]) || 1; if (doc.parts.some(q => q !== p && q.t === "port" && parseInt(q.v.num) === n)) { toast(`Port ${n} already exists.`, true); return false; } p.ref = "PORT" + n; k["v.num"] = String(n); }
+  if (p.t === "VAC" && k["v.sig"] === "multi") { readInto(tmp); const bad = mtBad(eqV(tmp)); if (bad) { toast(bad[0].toUpperCase() + bad.slice(1) + ".", true); return false; } }
   snap();
   if (pnWant !== null && pnWant !== pnShown(p)) { if (pnWant) { if (doc.hidePN) p.hidepn = false; else delete p.hidepn; } else p.hidepn = true; }
   if (k.ref !== undefined) { const old = p.ref; p.ref = k.ref.trim().replace(/\s+/g, "_"); doc.graphs.forEach(g => { if (g.set && g.set.src === old) g.set.src = p.ref; }); }
@@ -1860,7 +2062,7 @@ function simMenu(anchor) {
   const fg = gById(focusedId());
   openMenu(anchor, [
     { head: "Add a new analysis" },
-    ...["op", "dc", "tran", "ac", "noise", "ls"].map(a => ({ label: ANA[a] + "…", icon: ICON[a], act: () => simDialog(newGraph(a), true) })),
+    ...["op", "dc", "tran", "ac", "noise", "ls", "spec"].map(a => ({ label: ANA[a] + "…", icon: ICON[a], act: () => simDialog(newGraph(a), true) })),
     { sep: 1 },
     { label: "Run all graphs", sub: "F5", act: () => runGraphs(doc.graphs) },
     ...(fg ? [{ label: `Run “${fg.name}”`, act: () => runGraphs([fg]) }, { label: `Settings of “${fg.name}”…`, act: () => simDialog(fg, false) }] : []),
@@ -1894,6 +2096,9 @@ function simDialog(g, isNew) {
       + `<details class="more"><summary>Accuracy</summary><div class="cols2" style="margin-top:8px">${row("Settling periods", "s.settle", s.settle, "10")}${row("Measured periods", "s.meas", s.meas, "4")}${row("Points / period", "s.ppp", s.ppp, "100")}</div><div class="note">Each point is one transient: the circuit settles for the first periods, then the fundamental, H2 and H3 come from an exact DFT over whole periods. Circuits with slow time constants (coupling capacitors, bias networks) need more settling periods.</div></details>`
       + `<div class="note">Like harmonic balance in AWR: the source is driven with a sine of each level (or frequency) and the circuit's real non-linear behaviour — clipping, slew rate, compression — is simulated. dBm is the source's available power, Vpk² / (8·Rs). Gain reference “the source” gives the transducer gain Pout − Pavs (needs Rs and a load), or Vout / EMF; a probe gives the voltage gain Out / In, like the AC graph. P1dB is marked on the gain curve.</div>`;
   }
+  if (g.ana === "spec") b += `<div class="cols2">${srow("Show as", "s.unit", s.unit, SPEC_U)}${row("Load for dBm (Ω)", "s.rl", s.rl, "50")}${row("Stop frequency", "s.fstop", s.fstop, "auto")}${row("Resolution Δf (Hz)", "s.df", s.df, "auto")}</div>`
+      + `<details class="more"${s.settle || s.dc === "1" || s.lab === "" ? " open" : ""}><summary>Accuracy and display</summary><div class="cols2" style="margin-top:8px">${row("Settling time", "s.settle", s.settle, "auto")}${row("Points / period", "s.ppp", s.ppp, "50")}${row("Range shown (dB)", "s.dyn", s.dyn, "90")}${srow("DC line", "s.dc", s.dc || "", [["", "Hidden"], ["1", "Shown at 0 Hz"]])}${srow("Line labels", "s.lab", s.lab ?? "1", [["1", "Shown on the graph"], ["", "Hidden"]])}</div></details>`
+      + `<div class="note">Runs a transient, waits for the circuit to settle and takes an FFT — so filtering, harmonics and intermodulation of the real circuit are all included. When the tones share a common step (100 MHz and 110 MHz → 10 MHz) the FFT covers whole periods and every line is exact; otherwise a flat-top window is used. Auto: the stop frequency covers all tones, the settling time is at least 20 periods of the lowest tone. dBm = Vrms² / load at the probed node.</div>`;
   b += `</fieldset>`;
   if (g.ana !== "op" && g.ana !== "noise" && g.ana !== "ls") b += `<fieldset class="fs"><legend>Probes to plot</legend>${probeList(g)}</fieldset>`;
   const ports = portList();
@@ -1923,6 +2128,7 @@ function saveSim(g, isNew, run) {
   const spc = $$("[data-sp]", dlg); if (spc.length) ng.sp = spc.filter(c => c.checked).map(c => c.dataset.sp);
   const cb = $$("[data-probe]", dlg); if (cb.length) ng.probes = cb.filter(c => c.checked).map(c => c.dataset.probe);
   if (k["m.mode"] !== undefined) ng.multi = { mode: k["m.mode"], step: { pid: k["m.pid"] || "", key: k["m.key"] || "value", vals: k["m.vals"] || "" }, mc: { n: k["m.n"] || "30", dist: k["m.dist"] || "gauss" } };
+  if (ng.ana === "spec") { for (const [kk, t] of [["fstop", "stop frequency"], ["df", "resolution"], ["settle", "settling time"], ["rl", "load"]]) if (String(ng.set[kk] || "").trim() ? !(E(ng.set[kk]) > 0) : kk === "rl" && ng.set.unit === "dBm") { toast(`Invalid ${t}.`, true); return false; } }
   if (ng.ana === "tran" && !(E(ng.set.tstop) > 0)) { toast("Invalid stop time.", true); return false; }
   if ((ng.ana === "ac" || ng.ana === "noise") && !(E(ng.set.fstart) > 0 && E(ng.set.fstop) > E(ng.set.fstart))) { toast("Invalid frequency range.", true); return false; }
   if (ng.ana === "ls") { if (!ng.set.out) { toast("Choose an output probe.", true); return false; } if ((ng.set.oshow === "dbm" || ng.set.oshow === "both") && !(E(ng.set.rl) > 0)) { toast("Output in dBm needs a load resistance (e.g. 50).", true); return false; } try { lsPoints(ng); } catch (e) { toast(e.message.replace(/^[^:]*: /, ""), true); return false; } }
@@ -1963,7 +2169,7 @@ TILEART.njf = PDEF.J.body({ v: { model: "" } }); TILEART.pjf = PDEF.J.body({ v: 
 function catalog() {
   const cats = [
     { id: "passive", name: "Passives & basics", items: [...BASIC.filter(b => ["R", "C", "L", "gnd", "label"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "Equation block", s: "VARIABLES · cap = 10n, use cap as a value", f: "generic", place: () => setTool("place:eqn") }] },
-    { id: "sources", name: "Sources", items: [...BASIC.filter(b => ["VDC", "VAC", "I"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "DC power port", s: "SUPPLY · VCC / +5V on a pin, no source needed", f: "generic", place: () => setTool("place:pwr") }] },
+    { id: "sources", name: "Sources", items: [...BASIC.filter(b => ["VDC", "VAC", "I"].includes(b[0])).map(([t, n, s]) => ({ n, s, f: "generic", place: () => setTool("place:" + t) })), { n: "Multi-tone source", s: "SOURCE · mixer output, two-tone / IMD test, any mix of sine, square, AM, FM…", f: "generic", k: "multitone two-tone imd mixer rf lo if", place: () => setTool("place:VAC", { v: MTDEF() }) }, { n: "DC power port", s: "SUPPLY · VCC / +5V on a pin, no source needed", f: "generic", place: () => setTool("place:pwr") }] },
     { id: "probes", name: "Probes", items: [{ n: "Voltage probe", s: "PROBE · net voltage to ground", f: "generic", place: () => setTool("place:vprobe") }, { n: "Current probe", s: "PROBE · series current", f: "generic", place: () => setTool("place:iprobe") }, { n: "Differential probe", s: "PROBE · v(+) − v(−) between two nets", f: "generic", place: () => setTool("place:dprobe") }] },
     { id: "rfcap", name: "Capacitors — manufacturer models", items: [] },
     { id: "rfind", name: "Inductors — manufacturer models", items: [] },
@@ -2326,8 +2532,8 @@ function nextRun(relax) {
       r.resume = () => { if (running !== r) return; if (relax) { r.vi++; if (r.vi < j.q.length) nextRun(); else { finishJob(j); r.ji++; r.vi = 0; if (r.ji < r.jobs.length) nextRun(); else finishAll(); } } else nextRun(true); };
       restartWorker(); return;
     }
-    j.errs.set("Timed out (90 s): engine restarted.", 1); r.aborted = true; finishAll(); restartWorker();
-  }, lsPt ? (relax ? 40000 : 25000) : 90000);
+    j.errs.set(j.g.ana === "spec" ? "Timed out (240 s): engine restarted. Use a coarser resolution or a shorter settling time." : "Timed out (90 s): engine restarted.", 1); r.aborted = true; finishAll(); restartWorker();
+  }, lsPt ? (relax ? 40000 : 25000) : j.g.ana === "spec" ? 240000 : 90000);
   $("#simstat").textContent = `${j.g.name}: running${j.q.length > 1 ? ` ${r.vi + 1}/${j.q.length}` : ""}${v.pt ? ` · ${fmtX(v.pt.x, j.g.set.mode === "freq" ? "lsf" : j.g.set.unit === "dBm" ? "lspd" : "lspv")}` : ""}…`;
   setGraphBusy(j.g.id, true);
   worker.postMessage({ type: "run", id: r.sub, netlist: relax ? v.nl.txt.replace(/^\.options reltol=1e-6 vntol=1e-9$/m, ".options reltol=1e-4") : v.nl.txt });
@@ -2343,6 +2549,11 @@ function onPart(m) {
     if (vo && t.length > 4 && (!ls.inp || vi)) { const ho = lsHarm(t, vo.re, q.pt.f, nM, ppp), hi = vi ? lsHarm(t, vi.re, q.pt.f, nM, ppp) : null;
       j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, pi: q.pi, met: { x: q.pt.x, amp: q.pt.amp, o1: ho[0], o2: Math.hypot(...ho[1]), o3: Math.hypot(...ho[2]), i1: hi ? hi[0] : [0, -q.pt.amp] } }); }
     else j.errs.set(`no data for ${!vo ? ls.out : ls.inp}`, (j.errs.get(`no data for ${!vo ? ls.out : ls.inp}`) || 0) + 1);
+  } else if (m.result && j.g.ana === "spec") {   // keep only the spectra
+    const q = j.q[r.vi], sc = specCols(m.result.cols, j.tm.map, q.nl.plan);
+    if (sc.x.length) { j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, dr: null, plan: q.nl.plan, drift: sc.drift, r: { cols: sc.cols, numPoints: sc.x.length } });
+      if (sc.drift > .1) { const w = `the circuit had not settled (lines still move by ${sc.drift < 20 ? sc.drift.toFixed(1) + " dB" : "more than 20 dB"}) — increase the settling time in the settings`; j.errs.set(w, (j.errs.get(w) || 0) + 1); } }
+    else j.errs.set("error: no data for the probes", 1);
   } else if (m.result) j.runs.push({ label: j.q[r.vi].label, nominal: !!j.q[r.vi].nominal, vi: j.q[r.vi].vi, dr: j.q[r.vi].dr, r: m.result });
   r.vi++;
   if (r.vi < j.q.length) return nextRun();
@@ -2362,7 +2573,7 @@ function finishJob(j) {
   const merged = [...byV.values()].map(rs => { const prim = rs.find(x => x.dr === j.d0) || rs[0], cols = new Map(prim.r.cols.slice(kind === "op" ? 0 : 1).map(c => [c.name.toLowerCase(), c]));
     rs.forEach(x => { if (x.dr != null) x.r.cols.slice(1).forEach(c => cols.set(c.name.toLowerCase() + "@" + x.dr, c)); });
     [...j.tm.map.map(m => m.v), j.tm.refV].forEach(v => { if (v && v.startsWith("vd(") && !cols.has(v)) { const c = diffCol(k => cols.get(k), v); if (c) cols.set(v, c); } });
-    return { label: prim.label, nominal: prim.nominal, x: prim.r.cols[0].re, n: prim.r.numPoints, cols }; });
+    return { label: prim.label, nominal: prim.nominal, x: prim.r.cols[0].re, n: prim.r.numPoints, cols, ...(prim.plan ? { coh: prim.plan.coh, plan: prim.plan, drift: prim.drift } : {}) }; });
   RES[g.id] = { kind, multi: merged.length > 1 ? g.multi.mode : null, map: j.tm.map, refV: j.tm.refV, refLabel: j.tm.refLabel, ms: j.ms, at: new Date(), nl0: j.nl0, dr0: j.d0, rev: circuitRev, stale: false, runs: merged };
   if (kind === "op") { opRes = new Map(j.runs[0].r.cols.map(c => [c.name.toLowerCase(), c.re[0]])); render(); }
   VS[g.id] = { pview: null };
@@ -2450,7 +2661,7 @@ function uiOf(g, k) { g.ui ||= {}; const d = { lg: { open: true }, ro: { open: f
 function setGraphBusy(id, on) { const el = views.get(id); if (!el) return; const b = el.querySelector("[data-a=run]"); if (b) { b.disabled = on; b.textContent = on ? "Running…" : "▶ Run"; } }
 function graphMeta(g) {
   const s = g.set, F = (v, u) => fmtEng(E(v), u, 4);
-  const m = { ls: s.mode === "freq" ? `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} at ${s.lvl}${s.unit === "dBm" ? " dBm" : " V"}` : `${s.start} → ${s.stop}${s.unit === "dBm" ? " dBm" : " V"} at ${F(s.f0, "Hz")}`, op: "all nodes", dc: `${s.src}: ${s.start} → ${s.stop} · step ${s.step}`, tran: `0 → ${F(s.tstop, "s")}`, ac: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} · ${s.ppd} pts/dec`, noise: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")}` }[g.ana];
+  const m = { ls: s.mode === "freq" ? `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} at ${s.lvl}${s.unit === "dBm" ? " dBm" : " V"}` : `${s.start} → ${s.stop}${s.unit === "dBm" ? " dBm" : " V"} at ${F(s.f0, "Hz")}`, op: "all nodes", dc: `${s.src}: ${s.start} → ${s.stop} · step ${s.step}`, tran: `0 → ${F(s.tstop, "s")}`, ac: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")} · ${s.ppd} pts/dec`, noise: `${F(s.fstart, "Hz")} → ${F(s.fstop, "Hz")}`, spec: (r => r && r.kind === "spec" && r.runs[0].plan ? `0 → ${fmtEng(r.runs[0].plan.fstop, "Hz", 4)} · Δf ${fmtEng(r.runs[0].plan.df, "Hz", 4)}${r.runs[0].coh ? "" : " · flat-top window"}` : "FFT of a transient")(RES[g.id]) }[g.ana];
   return m + (g.multi && g.multi.mode === "step" ? " · sweep" : g.multi && g.multi.mode === "mc" ? ` · MC ×${g.multi.mc.n}` : "");
 }
 function styleOf(res, ti, ri, run) {
@@ -2469,6 +2680,7 @@ function series(res, g, run, v) {
   if (v.startsWith("ls:")) { const c = run.cols.get(v); return c ? { y: c.re } : {}; }
   if (v.startsWith("nf:")) { const y = nfCol(run, v); return y ? { y } : {}; }
   const col = v.startsWith("s:") ? sCol(run, v) : run.cols.get(v); if (!col) return {};
+  if (res.kind === "spec") return { y: specY(g, col.re, v.startsWith("i(")) };
   if (res.kind === "ac") {
     const r = res.refV && res.refV !== v && !v.startsWith("s:") ? run.cols.get(res.refV) : null, n = run.n, mag = new Float64Array(n), ph = new Float64Array(n), lin = g.disp === "mag";
     let prev = 0, off = 0;
@@ -2486,16 +2698,16 @@ function series(res, g, run, v) {
 }
 function niceTicks(a, b, n = 6) { const span = b - a || Math.abs(a) || 1, raw = span / n, p = 10 ** Math.floor(Math.log10(raw)), f = raw / p; const st = (f < 1.5 ? 1 : f < 3 ? 2 : f < 7 ? 5 : 10) * p, t = []; for (let v = Math.ceil(a / st) * st; v <= b + st * 1e-9; v += st) t.push(Math.abs(v) < st * 1e-9 ? 0 : v); return t; }
 function interp(xs, ys, x, logx) {
-  const n = xs.length; if (!n) return NaN; if (x <= xs[0]) return ys[0]; if (x >= xs[n - 1]) return ys[n - 1];
+  const n = xs.length; if (!n) return NaN; if (xs.snap && n > 1) { const i = Math.round(x / (xs[1] - xs[0])); return i < 0 || i >= n ? NaN : ys[i]; } if (x <= xs[0]) return ys[0]; if (x >= xs[n - 1]) return ys[n - 1];
   let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (xs[m] <= x) lo = m; else hi = m; }
   const t = logx ? (Math.log(x) - Math.log(xs[lo])) / (Math.log(xs[hi]) - Math.log(xs[lo])) : (x - xs[lo]) / (xs[hi] - xs[lo] || 1);
   return ys[lo] + (ys[hi] - ys[lo]) * t;
 }
 function idxRange(xs, pv) { const n = xs.length; let i0 = 0, i1 = n - 1; while (i0 < n - 1 && xs[i0 + 1] < pv.x0) i0++; while (i1 > 0 && xs[i1 - 1] > pv.x1) i1--; return [i0, i1]; }
-function crossX(xs, ys, y, pv, logx) { const [i0, i1] = idxRange(xs, pv); for (let i = Math.max(1, i0); i <= i1; i++) { const a = ys[i - 1], b = ys[i]; if ((a - y) * (b - y) <= 0 && a !== b) { const t = (y - a) / (b - a); return logx ? 10 ** (Math.log10(xs[i - 1]) + t * (Math.log10(xs[i]) - Math.log10(xs[i - 1]))) : xs[i - 1] + t * (xs[i] - xs[i - 1]); } } return null; }
-const paneUnit = (pn, k, g, gm) => pn.key === "y2" ? "°" : k === "ac" ? (g.disp === "mag" ? "" : "dB") : /\((dB|dBm|dBc)\)/.test(pn.lab) ? /\((dB|dBm|dBc)\)/.exec(pn.lab)[1] : k === "noise" ? "V/√Hz" : ((gm.flat.find(s => inPane(pn, s.pid)) || gm.flat[0] || {}).u || "");
+function crossX(xs, ys, y, pv, logx) { if (xs.snap) return null; const [i0, i1] = idxRange(xs, pv); for (let i = Math.max(1, i0); i <= i1; i++) { const a = ys[i - 1], b = ys[i]; if ((a - y) * (b - y) <= 0 && a !== b) { const t = (y - a) / (b - a); return logx ? 10 ** (Math.log10(xs[i - 1]) + t * (Math.log10(xs[i]) - Math.log10(xs[i - 1]))) : xs[i - 1] + t * (xs[i] - xs[i - 1]); } } return null; }
+const paneUnit = (pn, k, g, gm) => pn.key === "y2" ? "°" : k === "ac" ? (g.disp === "mag" ? "" : "dB") : /\((dB|dBm|dBc|dBV|dBA)\)/.test(pn.lab) ? /\((dB|dBm|dBc|dBV|dBA)\)/.exec(pn.lab)[1] : k === "noise" ? "V/√Hz" : ((gm.flat.find(s => inPane(pn, s.pid)) || gm.flat[0] || {}).u || "");
 const yUnit = (res, g, s, key) => key === "y2" ? "°" : res.kind === "ac" ? (g.disp === "mag" ? (res.refV ? "" : "V") : "dB") : s.u;
-const fmtY = (v, u) => u === "dB" || u === "dBm" || u === "dBc" ? `${v.toFixed(2)} ${u}` : u === "°" ? `${v.toFixed(1)}°` : fmtEng(v, u, 4);
+const fmtY = (v, u) => /^dB/.test(u) ? `${v.toFixed(2)} ${u}` : u === "°" ? `${v.toFixed(1)}°` : fmtEng(v, u, 4);
 
 function drawGraph(id) {
   const g = gById(id), el = views.get(id); if (!g || !el || !el.isConnected) return;
@@ -2558,6 +2770,7 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
     })()
     : k === "noise" && pids.includes("nf") ? (pids.length === 1 ? [{ y0: T, y1: H - B, key: "y", pid: "nf", lab: "Noise figure (dB)", logy: false }]
       : [{ y0: T, y1: T + (H - T - B) * 0.45 - 9, key: "y", pid: "nf", lab: "Noise figure (dB)", logy: false }, { y0: T + (H - T - B) * 0.45 + 9, y1: H - B, key: "y", pids: pids.filter(p => p !== "nf"), lab: "Noise density (V/√Hz)", logy: true }])
+    : k === "spec" ? [{ y0: T, y1: H - B, key: "y", lab: specDb(g) ? `Level (${[...new Set(maps.map(m => m.u))].join(" / ") || "dBm"})${(g.set.unit || "dBm") === "dBm" ? ` in ${fmtEng(E(g.set.rl) || 50, "Ω", 3)}` : ""}` : unitLab(maps).replace(")", g.set.unit === "Vrms" ? " rms)" : " peak)"), logy: false }]
     : [{ y0: T, y1: H - B, key: "y", lab: k === "noise" ? "Noise density (V/√Hz)" : unitLab(maps), logy: k === "noise" }];
   const fx = logx ? v => L + (Math.log10(v) - Math.log10(pv.x0)) / (Math.log10(pv.x1) - Math.log10(pv.x0)) * (W - L - R) : v => L + (v - pv.x0) / (pv.x1 - pv.x0 || 1) * (W - L - R);
   const ix = px => logx ? 10 ** (Math.log10(pv.x0) + (px - L) / (W - L - R) * (Math.log10(pv.x1) - Math.log10(pv.x0))) : pv.x0 + (px - L) / (W - L - R) * (pv.x1 - pv.x0);
@@ -2568,8 +2781,9 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
     const fl = flat.filter(s => inPane(pn, s.pid)), fz = froz.filter(s => inPane(pn, s.pid));
     [...fl, ...fz].forEach(s => { const ys = s[pn.key]; if (!ys) return; const [i0, i1] = s.rg; for (let i = i0; i <= i1; i++) { let v = ys[i]; if (pn.logy) { if (!(v > 0)) continue; v = Math.log10(v); } if (isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); } } });
     if (!isFinite(lo)) { lo = 0; hi = 1; }
+    if (k === "spec") { if (specDb(g)) lo = Math.max(lo, hi - specDyn(g)); else lo = 0; if (hi - lo < 1e-15) hi = lo + 1; if (g.set.lab !== "") hi += (hi - lo) * .07; }
     if (hi - lo < 1e-12) { const d = pn.logy ? 0.5 : Math.abs(hi) * 0.1 || 1; lo -= d; hi += d; }
-    const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+    const pad = (hi - lo) * 0.08; if (k !== "spec" || specDb(g)) lo -= pad; hi += pad;
     if (pn.logy) { lo = Math.floor(lo * 4) / 4; hi = Math.ceil(hi * 4) / 4; }
     pn.pk = paneKey(pn); const yz = st.yv && st.yv[pn.pk]; if (yz) { lo = yz[0]; hi = yz[1]; }   // box zoom
     pn.lo = lo; pn.hi = hi;
@@ -2584,7 +2798,8 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
     c.save(); c.translate(16, (pn.y0 + pn.y1) / 2); c.rotate(-Math.PI / 2); c.textAlign = "center"; c.font = FONTB; c.fillStyle = ink; c.fillText(pn.lab, 0, 0); c.restore();
     c.save(); c.beginPath(); c.rect(L, pn.y0, W - L - R, pn.y1 - pn.y0); c.clip();
     const order = [...fz, ...(res.multi === "mc" ? [...fl].sort((a, b) => (a.run.nominal ? 1 : 0) - (b.run.nominal ? 1 : 0)) : fl)];
-    order.forEach(s => { const ys = s[pn.key]; if (!ys) return; const xs = s.run.x, [i0, i1] = s.rg; c.strokeStyle = s.color; c.lineWidth = s.w; c.globalAlpha = s.a; c.setLineDash(s.dash); c.beginPath(); let started = false; for (let i = Math.max(0, i0 - 1); i <= Math.min(xs.length - 1, i1 + 1); i++) { const v = ys[i]; if (pn.logy && !(v > 0)) continue; const X = fx(xs[i]), Y = pn.fy(v); if (!started) { c.moveTo(X, Y); started = true; } else c.lineTo(X, Y); } c.stroke(); });
+    if (k === "spec") drawSpec(c, order, pn, { fx, pv, g, L, R, W, ink, panel, flat: fl, res });
+    else order.forEach(s => { const ys = s[pn.key]; if (!ys) return; const xs = s.run.x, [i0, i1] = s.rg; c.strokeStyle = s.color; c.lineWidth = s.w; c.globalAlpha = s.a; c.setLineDash(s.dash); c.beginPath(); let started = false; for (let i = Math.max(0, i0 - 1); i <= Math.min(xs.length - 1, i1 + 1); i++) { const v = ys[i]; if (pn.logy && !(v > 0)) continue; const X = fx(xs[i]), Y = pn.fy(v); if (!started) { c.moveTo(X, Y); started = true; } else c.lineTo(X, Y); } c.stroke(); });
     c.globalAlpha = 1; c.setLineDash([]); c.restore();
   });
   c.font = FONT; c.fillStyle = ink; c.globalAlpha = .85; c.textAlign = "center"; c.textBaseline = "top";
@@ -2596,6 +2811,26 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
   st.geom = { fx, ix, L, R, W, H, T, B, X0, X1, logx, panes, S, flat, froz, k };
   drawCursors(c, g, res, st, { ink, panel, acc });
   drawPeek(c, g, res, st, { ink, panel, acc });
+}
+// spectral lines as stems (several traces side by side), a windowed spectrum as a curve; the strongest lines get their value written on them
+function drawSpec(c, order, pn, o) {
+  const { fx, pv, g } = o, live = order.filter(s => !s.frozen), nT = live.length; let k = 0;
+  order.forEach(s => { const y = s.y, xs = s.run.x; if (!y) return; const off = s.frozen || s.run.coh === false ? 0 : (k++ - (nT - 1) / 2) * Math.min(4, 24 / nT), [i0, i1] = s.rg; s.xoff = off;
+    c.strokeStyle = c.fillStyle = s.color; c.globalAlpha = s.a; c.setLineDash(s.frozen ? s.dash : []);
+    if (s.run.coh === false) { c.lineWidth = s.w; c.beginPath(); let on = false; for (let i = i0; i <= i1; i++) { if (!isFinite(y[i])) continue; const X = fx(xs[i]), Y = Math.min(pn.fy(y[i]), pn.y1 + 50); if (on) c.lineTo(X, Y); else c.moveTo(X, Y); on = true; } c.stroke(); return; }
+    c.lineWidth = s.frozen ? 1.4 : Math.max(1.6, s.w + .4); c.beginPath(); const tops = [];
+    for (let i = i0; i <= i1; i++) { if (!isFinite(y[i]) || y[i] < pn.lo || (pn.lo === 0 && y[i] < pn.hi * 1e-4)) continue; const X = fx(xs[i]) + off; if (xs[i] < pv.x0 || xs[i] > pv.x1) continue; const Y = pn.fy(y[i]); c.moveTo(X, pn.y1); c.lineTo(X, Y); if (tops.length < 400) tops.push([X, Y]); }
+    c.stroke(); c.setLineDash([]); tops.forEach(([X, Y]) => { c.beginPath(); c.arc(X, Y, s.frozen ? 2 : 3, 0, 7); c.fill(); }); });
+  c.globalAlpha = 1; c.setLineDash([]);
+  if (g.set.lab === "") return;
+  const boxes = [], cand = o.flat.filter(s => !(o.res.multi === "mc" && !s.run.nominal)).flatMap(s => specPeaks(s, pv, g, 14).map(q => ({ ...q, s }))).sort((a, b) => b.y - a.y);
+  c.font = "600 11.5px 'IBM Plex Sans', system-ui, sans-serif"; c.textAlign = "center"; c.textBaseline = "bottom";
+  const hit = b => boxes.some(z => b[0] < z[2] && b[2] > z[0] && b[1] < z[3] && b[3] > z[1]);
+  cand.forEach(q => { if (boxes.length >= 24) return; const l1 = fmtEng(q.x, "Hz", 4), l2 = fmtY(q.y, q.s.u), w = Math.max(c.measureText(l1).width, c.measureText(l2).width) + 6, x0 = fx(q.x) + (q.s.xoff || 0), top = pn.fy(q.y); if (top < pn.y0 || top > pn.y1) return;
+    const cl = x => Math.max(o.L + w / 2 + 2, Math.min(o.W - o.R - w / 2 - 2, x));
+    for (const [X, Y] of [[cl(x0), top - 6], [x0 + w / 2 + 7, top + 24], [x0 - w / 2 - 7, top + 24]]) {   // above the line, else to its right or left
+      const b = [X - w / 2, Y - 27, X + w / 2, Y]; if (b[0] < o.L || b[2] > o.W - o.R || b[1] < pn.y0 || b[3] > pn.y1 || hit(b)) continue; boxes.push(b);
+      c.globalAlpha = .82; c.fillStyle = o.panel; c.fillRect(b[0], b[1], w, 27); c.globalAlpha = 1; c.fillStyle = o.ink; c.fillText(l1, X, Y - 13); c.fillStyle = q.s.color; c.fillText(l2, X, Y); return; } });
 }
 const unitLab = maps => { const us = [...new Set(maps.map(m => m.u))]; return us.length === 1 ? (us[0] === "V" ? "Voltage (V)" : "Current (A)") : "Voltage / current"; };
 
@@ -2637,7 +2872,7 @@ function delCursor(g, cid) { if (!cid) return; g.cur = g.cur.filter(c => c.id !=
 function paneOfY(gm, y) { return gm.panes.find(p => y >= p.y0 - 4 && y <= p.y1 + 4) || gm.panes[0]; }
 function nearestTrace(gm, x, y, pn) {
   let best = null, bd = Infinity;
-  [...gm.flat, ...(gm.froz || []).filter(s => !s.fri).map(s => ({ ...s, ri: 0 }))].forEach(s => { if (!inPane(pn, s.pid)) return; if (s.ri !== 0 && !(gm.S.length > 1 && s.run.nominal)) { if (s.ri !== 0) return; } const ys = s[pn.key]; if (!ys) return; const v = interp(s.run.x, ys, gm.ix(x), gm.logx); if (!isFinite(v) || (pn.logy && !(v > 0))) return; const d = Math.abs(pn.fy(v) - y); if (d < bd) { bd = d; best = s; } });
+  [...gm.flat, ...(gm.froz || []).filter(s => !s.fri).map(s => ({ ...s, ri: 0 }))].forEach(s => { if (!inPane(pn, s.pid)) return; if (s.ri !== 0 && !(gm.S.length > 1 && s.run.nominal)) { if (s.ri !== 0) return; } const ys = s[pn.key]; if (!ys) return; const sX = gm.k === "spec" ? specSnap(gm, gm.ix(x), [s]) : gm.ix(x), v = interp(s.run.x, ys, sX, gm.logx); if (!isFinite(v) || (pn.logy && !(v > 0))) return; const d = Math.abs(Math.min(pn.fy(v), pn.y1) - y) + (gm.k === "spec" ? Math.abs(gm.fx(sX) + (s.xoff || 0) - x) : 0); if (d < bd) { bd = d; best = s; } });
   return best;
 }
 function traceFor(gm, cur) { return cur.fid ? (gm.froz || []).find(s => s.fid === cur.fid && s.pid === cur.pid && !s.fri) || null : gm.flat.find(s => s.pid === cur.pid && s.ri === 0) || null; }
@@ -2650,7 +2885,7 @@ function ptPos(gm, cur) {
   const s = traceFor(gm, cur); if (!s) return null;
   const pn = paneFor(gm, cur.key, cur.pid); const ys = s[pn.key]; if (!ys) return null;
   const v = interp(s.run.x, ys, cur.x, gm.logx); if (!isFinite(v)) return null;
-  return { X: gm.fx(cur.x), Y: pn.fy(v), v, s, pn };
+  return { X: gm.fx(cur.x) + (s.xoff || 0), Y: pn.fy(v), v, s, pn };
 }
 function rrect(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
 // value box of a marker; off = [dx, dy] (pixels from the marker point) when the user has dragged it — then a leader line follows it
@@ -2668,16 +2903,17 @@ function tagBox(c, x, y, lines, col, panel, W, H, ink, off) {
 }
 function drawPeek(c, g, res, st, col) {
   const gm = st.geom, pk = st.peek; if (!pk || !gm) return;
-  const pn = gm.panes[pk.pi] || gm.panes[0], X = gm.ix(pk.x);
+  const pn = gm.panes[pk.pi] || gm.panes[0];  let X = gm.ix(pk.x), pkx = pk.x;
   const s = pk.fid ? (gm.froz || []).find(q => q.fid === pk.fid && q.pid === pk.pid && !q.fri) : gm.flat.find(q => q.pid === pk.pid && (q.ri === 0 || (gm.S.length > 1 && q.run.nominal))) || gm.flat.find(q => q.pid === pk.pid);
   c.save(); c.strokeStyle = col.ink; c.globalAlpha = .45; c.lineWidth = 1; c.setLineDash([3, 3]);
   c.beginPath(); c.moveTo(Math.round(pk.x) + .5, gm.panes[0].y0); c.lineTo(Math.round(pk.x) + .5, gm.panes[gm.panes.length - 1].y1); c.stroke(); c.restore();
   if (!s || !s[pn.key]) return;
+  if (gm.k === "spec") { X = specSnap(gm, X, [s]); pkx = gm.fx(X) + (s.xoff || 0); }
   const v = interp(s.run.x, s[pn.key], X, gm.logx); if (!isFinite(v)) return;
-  const Y = pn.fy(v);
-  c.save(); c.setLineDash([]); c.fillStyle = s.color; c.strokeStyle = col.panel; c.lineWidth = 2; c.beginPath(); c.arc(pk.x, Y, 4.5, 0, 7); c.fill(); c.stroke();
+  const Y = Math.min(pn.fy(v), pn.y1);
+  c.save(); c.setLineDash([]); c.fillStyle = s.color; c.strokeStyle = col.panel; c.lineWidth = 2; c.beginPath(); c.arc(pkx, Y, 4.5, 0, 7); c.fill(); c.stroke();
   c.globalAlpha = .45; c.strokeStyle = s.color; c.lineWidth = 1; c.setLineDash([3, 3]); c.beginPath(); c.moveTo(gm.L, Math.round(Y) + .5); c.lineTo(gm.W - gm.R, Math.round(Y) + .5); c.stroke(); c.restore();
-  tagBox(c, pk.x, Y, [`${s.label}${s.run.label && gm.S.length > 1 ? " · " + s.run.label : ""}`, fmtX(X, res.kind), fmtY(v, yUnit(res, g, s, pn.key))], s.color, col.panel, gm.W, gm.H, col.ink);
+  tagBox(c, pkx, Y, [`${s.label}${s.run.label && gm.S.length > 1 ? " · " + s.run.label : ""}`, fmtX(X, res.kind), fmtY(v, yUnit(res, g, s, pn.key))], s.color, col.panel, gm.W, gm.H, col.ink);
 }
 function drawCursors(c, g, res, st, col) {
   const gm = st.geom, k = res.kind; st.tags = {};
@@ -2750,6 +2986,7 @@ function bindPlot(el, id) {
       if (t === "h") { cur.y = pn.iy(y); cur.key = pn.key; if (pn.pid || pn.pids) cur.pp = pn.pid || pn.pids[0]; }
       if (t === "pt") { const s = nearestTrace(gm, x, y, pn); if (!s) { toast("No trace here."); return; } cur.pid = s.pid; if (s.fid) cur.fid = s.fid; cur.key = pn.key; cur.att = true; }
       if (t === "v") cur.att = false;
+      if (t !== "h") cur.x = specSnap(gm, cur.x, t === "pt" ? [traceFor(gm, cur)].filter(Boolean) : gm.flat);
       g.cur.push(cur); st.selCur = cur.id; endPlacing(g);
       if (g.cur.length === 1 && !uiOf(g, "ro").open && t !== "pt") uiOf(g, "ro").open = true;
       persist(); drawGraph(id); return;
@@ -2776,7 +3013,7 @@ function bindPlot(el, id) {
       if (pd.pn && pd.pn.pk) { const dy = (y - pd.y) / pd.pn.h * (pd.pn.hi - pd.pn.lo); (st.yv ||= {})[pd.pn.pk] = [pd.pn.lo + dy, pd.pn.hi + dy]; }
       drawGraph(id); return;
     }
-    if (pd.cur) { const cu = pd.cur; if (cu.t === "h") { const pn = paneFor(gm, cu.key, cu.pp); cu.y = pn.iy(Math.max(pn.y0, Math.min(pn.y1, y))); } else cu.x = gm.ix(Math.max(gm.L, Math.min(gm.W - gm.R, x))); pd.moved = true; drawGraph(id); return; }
+    if (pd.cur) { const cu = pd.cur; if (cu.t === "h") { const pn = paneFor(gm, cu.key, cu.pp); cu.y = pn.iy(Math.max(pn.y0, Math.min(pn.y1, y))); } else cu.x = specSnap(gm, gm.ix(Math.max(gm.L, Math.min(gm.W - gm.R, x))), cu.t === "pt" ? [traceFor(gm, cu)].filter(Boolean) : gm.flat); pd.moved = true; drawGraph(id); return; }
     if (pd.peek) { if (st.peek) { st.peek.x = Math.max(gm.L, Math.min(gm.W - gm.R, x)); drawGraph(id); } return; }
     if (pd.zoom && (Math.abs(x - pd.x) > 4 || Math.abs(y - pd.y) > 4 || st.sel2)) { st.sel2 = { a: pd.x, b: x, ya: pd.y, yb: y, pi: pd.pi }; drawGraph(id); }
   });
@@ -2868,6 +3105,7 @@ function legendRows(g, res) {
   if ((FROZEN[g.id] || []).length) extra.push({ head: `Frozen: ${FROZEN[g.id].length} earlier run${FROZEN[g.id].length > 1 ? "s" : ""} (dashed, lighter)` });
   if (res.multi === "step") { extra.push({ head: "Steps" }); res.runs.forEach((r, i) => extra.push({ color: COLORS[i % COLORS.length], c: [r.label] })); }
   if (res.multi === "mc") extra.push({ head: `Monte Carlo: nominal (thick) + ${res.runs.length - 1} runs` });
+  if (res.kind === "spec" && res.runs.some(r => r.drift > .1)) extra.push({ head: "⚠ not settled — increase the settling time" });
   if (res.kind === "lspd" || res.kind === "lspv") res.runs.filter(r => !(res.multi === "mc" && !r.nominal)).forEach(r => extra.push({ head: `${r.label ? r.label + ": " : ""}${r.p1 ? `P1dB in ${fmtX(r.p1.x, res.kind)} · out ${p1OutTxt(r.p1, res.lsShow)}` : `no 1 dB compression up to ${fmtX(r.x[r.n - 1], res.kind)}`}` }));
   return { rows, extra };
 }
@@ -2894,7 +3132,9 @@ function readoutRows(g, res, st) {
 }
 function measRows(g, res, st) {
   const gm = st.geom, k = res.kind, rows = [], vis = res.multi === "mc" ? gm.flat.filter(s => s.run.nominal) : gm.flat;
-  vis.slice(0, 40).forEach(s => rows.push({ color: s.color, c: [(res.multi === "step" ? s.run.label + " · " : res.multi === "mc" ? "nominal · " : "") + s.label, meas(s, k, st.pview, g.disp).txt] }));
+  if (k === "spec") { vis.slice(0, 12).forEach(s => { const pk = specPeaks(s, st.pview, g, 12), db = specDb(g); rows.push({ cls: "hd", color: s.color, c: [`${res.multi === "step" ? s.run.label + " · " : res.multi === "mc" ? "nominal · " : ""}${s.label} — strongest lines`, ""] });
+      pk.forEach(q => rows.push({ c: [fmtEng(q.x, "Hz", 6), `${fmtY(q.y, s.u)}${q === pk[0] ? "" : `  (${(db ? q.y - pk[0].y : 20 * Math.log10(q.y / pk[0].y)).toFixed(1)} dBc)`}`] })); if (!pk.length) rows.push({ c: ["no lines in view", ""] }); }); }
+  else vis.slice(0, 40).forEach(s => rows.push({ color: s.color, c: [(res.multi === "step" ? s.run.label + " · " : res.multi === "mc" ? "nominal · " : "") + s.label, meas(s, k, st.pview, g.disp).txt] }));
   if (res.multi) [...new Set(gm.flat.map(s => s.v))].forEach(v => {
     const ms = gm.flat.filter(s => s.v === v && !(res.multi === "mc" && s.run.nominal)).map(s => meas(s, k, st.pview, g.disp)), vals = ms.map(m => m.val).filter(isFinite); if (!vals.length) return;
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length, sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, vals.length - 1)), f = ms[0].fmt;
@@ -2966,6 +3206,7 @@ function meas(s, k, pv, disp) {
   }
   if (k === "noise" && s.u === "dB") { let mx = -Infinity, mn = Infinity, fm = 0; for (let i = i0; i <= i1; i++) { if (y[i] < mn) { mn = y[i]; fm = xs[i]; } mx = Math.max(mx, y[i]); } return { txt: `min ${mn.toFixed(2)} dB @ ${fmtX(fm, k)} · max ${mx.toFixed(2)} dB`, val: mn, lab: "minimum NF", fmt: v => `${v.toFixed(2)} dB` }; }
   if (k === "noise") { let acc = 0; for (let i = i0 + 1; i <= i1; i++) acc += (y[i] ** 2 + y[i - 1] ** 2) / 2 * (xs[i] - xs[i - 1]); return { txt: `integrated ${fmtEng(Math.sqrt(acc), "Vrms", 4)} (${fmtX(xs[i0], k)}–${fmtX(xs[i1], k)})`, val: Math.sqrt(acc), lab: "integrated noise", fmt: v => fmtEng(v, "Vrms", 4) }; }
+  if (k === "spec") { let m = -Infinity, f = 0; for (let i = i0; i <= i1; i++) if (y[i] > m) { m = y[i]; f = xs[i]; } return { txt: `strongest ${fmtY(m, s.u)} @ ${fmtX(f, k)}`, val: m, lab: "strongest line", fmt: v => fmtY(v, s.u) }; }
   let mx = -Infinity, mn = Infinity; for (let i = i0; i <= i1; i++) { mx = Math.max(mx, y[i]); mn = Math.min(mn, y[i]); }
   if (k.startsWith("ls")) {
     if (s.pid === "gain" && k !== "lsf") { const p1 = s.run.p1; return { txt: `small-signal ${s.run.g0.toFixed(2)} dB · ${p1 ? `P1dB in ${fmtX(p1.x, k)} · out ${p1OutTxt(p1, s.run.show)}` : "no 1 dB compression"}`, val: p1 ? p1.x : NaN, lab: "input P1dB", fmt: v => fmtX(v, k) }; }
@@ -3187,7 +3428,7 @@ async function runDoc(d, g) {
     const m = await engineRun(j.nl.txt);
     if (!m.result) throw new Error((m.errors || [])[0] || "no result");
     const cols = new Map(m.result.cols.map(c => [c.name.toLowerCase(), c]));
-    out.push({ label: j.label, x: m.result.cols[0].re, cols, get: n => cols.get(n.toLowerCase()) });
+    out.push({ label: j.label, x: m.result.cols[0].re, cols, plan: j.nl.plan, raw: m.result.cols, get: n => cols.get(n.toLowerCase()) });
   }
   return out;
 }
@@ -3331,7 +3572,15 @@ async function lsPolyRun(A, f = 1e6) {
     return { o1: Math.hypot(...h[0]), h2: Math.hypot(...h[1]), h3: Math.hypot(...h[2]), dc: h[3], i1: Math.hypot(...hi[0]) };
   } finally { ULIB = ULIB.filter(e => e !== LSPOLY); reindexLib(); }
 }
+async function specRun(rows, set, parts = d => tp(d, "R", ["in", "0"], { value: "1k" }), out = "v(in)", o = {}) {
+  const v = { ...PDEF.VAC.def, sig: "multi", off: "0", acm: "1", tunit: "V", rs: "0", ...o }; mtSet(v, rows);
+  const d = tdoc(); tp(d, "VAC", ["in", "0"], v); parts(d); const r = (await runDoc(d, tgraph("spec", { ppp: "50", ...set })))[0], c = specCols(r.raw, [{ v: out }], r.plan);
+  return f => c.cols[1].re[Math.round(f / r.plan.df)];
+}
 VTESTS.push(
+  { g: "Spectrum", name: "Multi-tone source: 10 MHz 1 V + 13 MHz 0.1 V + 3 MHz square 0.5 V, 3rd harmonic of the square", exp: "4·0.5/(3π) = 0.21221 V", run: async () => { const a = await specRun([{ f: "10M", a: "1" }, { f: "13M", a: "0.1" }, { t: "square", f: "3M", a: "0.5", d: "50" }], { fstop: "50M" }); const w = 2 / (3 * Math.PI), e = [[a(10e6), 1], [a(13e6), .1], [a(9e6), w]].map(([g, x]) => Math.abs(g / x - 1)); const r = R(w, a(9e6), 0.003, "V"); r.pass = r.pass && Math.max(...e) < 0.003; return r; } },
+  { g: "Spectrum", name: "FM tone, index 2: second sideband", exp: "J₂(2) = 0.35283 V", run: async () => { const a = await specRun([{ t: "fm", f: "100M", a: "1", m: "2M", d: "4M" }], {}); return R(0.3528340, a(104e6), 0.003, "V"); } },
+  { g: "Spectrum", name: "Two tones through an RC low-pass (fc = 100 MHz): level at 1 GHz", exp: "0.5/√101 = 49.75 mV", run: async () => { const a = await specRun([{ f: "100M", a: "0.5" }, { f: "1G", a: "0.5" }], {}, d => { tp(d, "R", ["in", "out"], { value: "1k" }); tp(d, "C", ["out", "0"], { value: "1.5915494p" }); }, "v(out)"); return R(0.5 / Math.sqrt(101), a(1e9), 0.005, "V"); } },
   { g: "Large signal", name: "y = x + 0.2x² − 0.1x³ at 1 V: fundamental, H2, H3, DC (exact: 0.925, 0.1, 0.025, 0.1 V)", exp: "−0.677 dB · −19.32 · −31.36 dBc", run: async () => {
     const m = await lsPolyRun(1), g = 20 * Math.log10(m.o1 / m.i1), h2 = 20 * Math.log10(m.h2 / m.o1), h3 = 20 * Math.log10(m.h3 / m.o1);
     const eg = 20 * Math.log10(0.925), e2 = 20 * Math.log10(0.1 / 0.925), e3 = 20 * Math.log10(0.025 / 0.925), err = Math.max(Math.abs(g - eg), Math.abs(h2 - e2), Math.abs(h3 - e3), Math.abs(m.dc - 0.1) * 100);

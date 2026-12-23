@@ -16,7 +16,9 @@ Designed by TunaBoy.
 - Schematic editor: Altium-style wiring with crossing hops, segment drag, Ctrl+arrow nudge, net labels, DC power ports,
   voltage / current / differential probes, AWR-style equation blocks (variables as part values), enable/disable parts, undo
 - Analyses: operating point, DC sweep, transient, AC (with S-parameters at ports), noise (noise figure or density),
-  large signal (P1dB, harmonics, AM-PM; output in dBm and/or volts)
+  large signal (P1dB, harmonics, AM-PM; output in dBm and/or volts),
+  spectrum (FFT in dBm / dBV / V)
+- Multi-tone source: any mix of sine, square, triangle, sawtooth, AM and FM tones, levels in V or dBm, mixer-output fill-in
 - Parameter sweep and Monte Carlo
 - Graphs in tabs or split windows, markers, box zoom, freeze/compare traces, PDF report
 - Generic parts built in; manufacturers' SPICE models (op-amps, transistors, RF capacitors and inductors, ferrite beads…)

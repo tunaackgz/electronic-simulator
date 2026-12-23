@@ -1126,7 +1126,7 @@ function isConn(x, y) { if (connPts().some(c => c.x === x && c.y === y)) return 
 // ---------------- tools & pointer
 const hintEl = $("#hint");
 const HINTS = {
-  select: "Click: select · Drag: move (Ctrl: detach) · Space while dragging: rotate · Tab on a wire: whole net · Double-click a value: edit · Right-drag: pan · Wheel: zoom · Shift+wheel: pan sideways",
+  select: "Click: select · Drag: move (Ctrl: detach) · Space while dragging: rotate · Tab on a wire: whole net · Double-click a value: edit · Right-drag: pan · Wheel: scroll · Shift+wheel: sideways · Ctrl+wheel: zoom",
   wire: "Wire: click to add corners · click a pin or wire to finish · Space: flip the L · Esc: finish",
   place: "Place: click · Space or right-click: rotate · X: mirror · Esc: done",
   paste: "Paste: click to drop · Esc: cancel"
@@ -1248,11 +1248,17 @@ svg.addEventListener("contextmenu", e => e.preventDefault());
 // no browser context menu anywhere in the app (our own menus open under the cursor and would otherwise receive it);
 // text fields keep it for copy / paste
 document.addEventListener("contextmenu", e => { const t = e.target; if (t && t.closest && t.closest("input:not([type=checkbox]):not([type=radio]):not([type=color]), textarea, [contenteditable=true]")) return; e.preventDefault(); }, true);
-// Shift + wheel: horizontal pan (some browsers already turn Shift+wheel into deltaX)
+// Altium style: wheel = scroll up/down · Shift+wheel = scroll sideways · Ctrl+wheel (or trackpad pinch) = zoom at the cursor
 const wheelPx = (e, d) => d * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1);
+const capPx = d => Math.sign(d) * Math.min(Math.abs(d), 240);
 svg.addEventListener("wheel", e => { e.preventDefault();
-  if (e.shiftKey) { const d = wheelPx(e, e.deltaX || e.deltaY); view.tx -= Math.sign(d) * Math.min(Math.abs(d), 240); applyView(); render(); return; }
-  const r = svg.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top); render(); }, { passive: false });
+  if (e.ctrlKey || e.metaKey) {   // ±100 px per mouse notch → ×1.15; small pinch steps zoom smoothly
+    const r = svg.getBoundingClientRect(), d = Math.max(-100, Math.min(100, wheelPx(e, e.deltaY)));
+    zoomAt(Math.pow(1.15, -d / 100), e.clientX - r.left, e.clientY - r.top); render(); return;
+  }
+  let dx = wheelPx(e, e.deltaX), dy = wheelPx(e, e.deltaY);
+  if (e.shiftKey) { dx = dx || dy; dy = 0; }   // some browsers already turn Shift+wheel into deltaX
+  view.tx -= capPx(dx); view.ty -= capPx(dy); applyView(); render(); }, { passive: false });
 svg.addEventListener("pointerdown", e => {
   svg.setPointerCapture(e.pointerId);
   const [wx, wy] = toW(e), gx = sn(wx), gy = sn(wy);

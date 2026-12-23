@@ -1126,12 +1126,12 @@ function isConn(x, y) { if (connPts().some(c => c.x === x && c.y === y)) return 
 // ---------------- tools & pointer
 const hintEl = $("#hint");
 const HINTS = {
-  select: "Click: select · Drag: move (Ctrl: detach) · Space while dragging: rotate · Tab on a wire: whole net · Double-click a value: edit · Right-drag: pan",
+  select: "Click: select · Drag: move (Ctrl: detach) · Space while dragging: rotate · Tab on a wire: whole net · Double-click a value: edit · Right-drag: pan · Wheel: zoom · Shift+wheel: pan sideways",
   wire: "Wire: click to add corners · click a pin or wire to finish · Space: flip the L · Esc: finish",
   place: "Place: click · Space or right-click: rotate · X: mirror · Esc: done",
   paste: "Paste: click to drop · Esc: cancel"
 };
-const GRAPH_HINT = "Middle-drag: pan · Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Double-click a marker: move to X / Y";
+const GRAPH_HINT = "Middle-drag: pan · Left: hold to read a trace · drag a marker or its value box · Right-drag: zoom box · Right-click: fit / marker menu · Wheel: zoom X · Shift+wheel: pan X · Double-click a marker: move to X / Y";
 const setHint = () => { const id = focusedId(), gp = id && id !== "sch" && gById(id); hintEl.textContent = gp ? (VS[id] && VS[id].placing ? hintEl.textContent : GRAPH_HINT) : HINTS[tool.startsWith("place") ? "place" : tool] || ""; };
 let lastPwr = "5";
 // ================================================================ change part (Altium style)
@@ -1248,7 +1248,11 @@ svg.addEventListener("contextmenu", e => e.preventDefault());
 // no browser context menu anywhere in the app (our own menus open under the cursor and would otherwise receive it);
 // text fields keep it for copy / paste
 document.addEventListener("contextmenu", e => { const t = e.target; if (t && t.closest && t.closest("input:not([type=checkbox]):not([type=radio]):not([type=color]), textarea, [contenteditable=true]")) return; e.preventDefault(); }, true);
-svg.addEventListener("wheel", e => { e.preventDefault(); const r = svg.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top); render(); }, { passive: false });
+// Shift + wheel: horizontal pan (some browsers already turn Shift+wheel into deltaX)
+const wheelPx = (e, d) => d * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1);
+svg.addEventListener("wheel", e => { e.preventDefault();
+  if (e.shiftKey) { const d = wheelPx(e, e.deltaX || e.deltaY); view.tx -= Math.sign(d) * Math.min(Math.abs(d), 240); applyView(); render(); return; }
+  const r = svg.getBoundingClientRect(); zoomAt(e.deltaY < 0 ? 1.15 : 1 / 1.15, e.clientX - r.left, e.clientY - r.top); render(); }, { passive: false });
 svg.addEventListener("pointerdown", e => {
   svg.setPointerCapture(e.pointerId);
   const [wx, wy] = toW(e), gx = sn(wx), gy = sn(wy);
@@ -2716,7 +2720,7 @@ const paneKey = pn => pn.key + "|" + (pn.pid || (pn.pids || []).join(","));
 function bindPlot(el, id) {
   const cv = el.querySelector("canvas"); let pd = null;
   cv.addEventListener("contextmenu", e => e.preventDefault());
-  cv.title = "Left: hold to read the trace value · Middle-drag: pan · Right-drag: zoom box · Right-click: fit · Wheel: zoom X · Double-click: fit";
+  cv.title = "Left: hold to read the trace value · Middle-drag: pan · Right-drag: zoom box · Right-click: fit · Wheel: zoom X · Shift+wheel: pan X · Double-click: fit";
   cv.addEventListener("mousedown", e => { if (e.button === 1) e.preventDefault(); });   // no browser autoscroll on the middle button
   cv.addEventListener("auxclick", e => { if (e.button === 1) e.preventDefault(); });
   cv.addEventListener("pointercancel", () => { const st = VS[id]; pd = null; if (st && (st.peek || st.sel2)) { st.peek = null; st.sel2 = null; drawGraph(id); } });
@@ -2787,6 +2791,12 @@ function bindPlot(el, id) {
   cv.addEventListener("dblclick", e => { const st = VS[id]; if (!st) return; const g = gById(id), r = cv.getBoundingClientRect(), ht = st.geom && hitTag(g, st, e.clientX - r.left, e.clientY - r.top), cur = ht ? ht.cur : st.geom && hitCursor(g, st, e.clientX - r.left, e.clientY - r.top); if (cur) { cursorPosDialog(g, cur); return; } fitGraph(id); });
   cv.addEventListener("wheel", e => {
     const st = VS[id]; if (!st || !st.geom) return; e.preventDefault();
+    if (e.shiftKey) {   // Shift + wheel: pan X by 10 % of the visible span per notch
+      const gm = st.geom, a = st.pview.x0, b = st.pview.x1, d = wheelPx(e, e.deltaX || e.deltaY), fx = Math.sign(d) * Math.min(Math.abs(d) / 100, 3) * 0.1;
+      if (gm.logx) { const la = Math.log10(a), lb = Math.log10(b); let s = fx * (lb - la); s = Math.max(Math.log10(gm.X0) - la, Math.min(Math.log10(gm.X1) - lb, s)); st.pview = { x0: 10 ** (la + s), x1: 10 ** (lb + s) }; }
+      else { let s = fx * (b - a); s = Math.max(gm.X0 - a, Math.min(gm.X1 - b, s)); st.pview = { x0: a + s, x1: b + s }; }
+      drawGraph(id); return;
+    }
     const r = cv.getBoundingClientRect(), x = e.clientX - r.left, f = e.deltaY < 0 ? 0.8 : 1.25, gm = st.geom, pv = st.pview, cx = gm.ix(x);
     if (gm.logx) { const lc = Math.log10(cx); st.pview = { x0: 10 ** (lc - (lc - Math.log10(pv.x0)) * f), x1: 10 ** (lc + (Math.log10(pv.x1) - lc) * f) }; }
     else st.pview = { x0: cx - (cx - pv.x0) * f, x1: cx + (pv.x1 - cx) * f };

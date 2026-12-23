@@ -35,6 +35,8 @@ self.onmessage = async (ev) => {
     }
   }, 300);
   try {
+    // a run that aborts writes no output: without this the engine would read back the previous run's file as if it were the new result
+    { const m = sim.spiceModule || (sim.__getSpiceModuleForTests && sim.__getSpiceModuleForTests()); if (m && m.FS) m.FS.writeFile("out.raw", "Title: no result\nFlags: real\nNo. Variables: 1\nNo. Points: 0\nVariables:\n\t0\tnone\tnotype\nBinary:\n"); }
     sim.setNetList(msg.netlist);
     const noise = /^\s*\.noise\b/im.test(msg.netlist);
     sim.commandList = noise
@@ -45,7 +47,7 @@ self.onmessage = async (ev) => {
     if (pending !== msg.id) return;
     pending = null;
     let out = null;
-    if (r && r.data && r.data.length) {
+    if (r && r.data && r.data.length && r.numPoints > 0) {
       out = {
         dataType: r.dataType, names: r.variableNames, numPoints: r.numPoints,
         cols: r.data.map(d => {

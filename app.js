@@ -464,7 +464,7 @@ function mkPart(t, x, y, extra = {}) {
 const ANA = { op: "DC operating point", dc: "DC sweep", tran: "Transient", ac: "AC analysis", noise: "Noise", ls: "Large signal (gain compression)", spec: "Spectrum (FFT)" };
 // ---------------- spectrum: one transient, then an FFT over a whole number of periods of every tone (no leakage), or a flat-top window
 const SPEC_MAX = 400000;
-const SPEC_U = [["dBm", "Power (dBm)"], ["dBV", "Voltage, rms (dBV)"], ["Vpk", "Voltage, peak (V)"], ["Vrms", "Voltage, rms (V)"]];
+const SPEC_U = [["dBm", "dBm (power)"], ["dBV", "dBV (rms)"], ["Vpk", "V peak"], ["Vrms", "V rms"]];
 function gcdF(fs) { let g = 0; for (const f of fs) { const x = f * 1e3, r = Math.round(x); if (!(r > 0) || Math.abs(x - r) > 1e-6 * Math.max(1, x * 1e-6) || r > 9e15) return 0; let a = g, b = r; while (b) { const t = a % b; a = b; b = t; } g = a; } return g / 1e3; }
 function specPlan(g, parts = doc.parts) {
   const s = g.set, nm = g.name, blank = k => !String(s[k] ?? "").trim(), num = (k, t) => { const v = E(s[k]); if (!(v > 0 && isFinite(v))) throw new Error(`${nm}: invalid ${t}.`); return v; };
@@ -479,7 +479,9 @@ function specPlan(g, parts = doc.parts) {
   if (n > 1.5 * SPEC_MAX) throw new Error(`${nm}: ${(n / 1e6).toPrecision(2)} million time steps would be needed (highest tone ${fmtEng(hi || fstop, "Hz", 4)}, resolution ${fmtEng(df, "Hz", 3)}${blank("settle") ? "" : `, settling ${s.settle}`}). Use rounder tone frequencies, or set a coarser frequency resolution${blank("settle") ? "" : " or a shorter settling time"}.`);
   return { df, coh, fstop: Math.max(fstop, df), dt, Tm, Ts: st(Tm), steps: n, fs };
 }
-const specTran = q => `.options reltol=1e-6 vntol=1e-9\n.tran ${q.dt.toExponential(6)} ${(q.Ts + q.Tm).toExponential(12)} ${Math.max(0, q.Ts - q.Tm - 2 * q.dt).toExponential(12)} ${q.dt.toExponential(6)}`;
+// solver settings, tried in this order until one gets through: vendor op-amp models often refuse very tight tolerances
+const SPEC_OPT = [".options reltol=1e-4 vntol=1e-7", ".options reltol=1e-3", ".options reltol=1e-3 method=gear"];
+const specTran = q => `${SPEC_OPT[0]}\n.tran ${q.dt.toExponential(6)} ${(q.Ts + q.Tm).toExponential(12)} ${Math.max(0, q.Ts - q.Tm - 2 * q.dt).toExponential(12)} ${q.dt.toExponential(6)}`;
 const specSave = map => { const v = new Set(); map.forEach(m => { const d = /^vd\(([^,]+),([^)]+)\)$/.exec(m.v); (d ? [d[1], d[2]].filter(x => x !== "0").map(x => `v(${x})`) : [m.v]).forEach(x => v.add(x)); }); return v.size ? `.save ${[...v].join(" ")}\n` : ""; };
 function fft(re, im) {   // in place, radix 2
   const n = re.length; for (let i = 1, j = 0; i < n; i++) { let b = n >> 1; for (; j & b; b >>= 1) j ^= b; j ^= b; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
@@ -567,6 +569,7 @@ function lsTran(g) {
   const s = g.set, pt = g._ls || lsPoints(g)[0], T = 1 / pt.f, nS = Math.max(1, parseInt(s.settle) || 10), nM = Math.max(1, parseInt(s.meas) || 4), ppp = Math.max(16, Math.min(1000, parseInt(s.ppp) || 100)), dt = T / ppp;
   return `.options reltol=1e-6 vntol=1e-9\n.tran ${dt.toExponential(6)} ${((nS + nM) * T).toExponential(9)} ${(nS * T - 2 * dt).toExponential(9)} ${dt.toExponential(6)}`;
 }
+const lsEnd = (g, pt) => (Math.max(1, parseInt(g.set.settle) || 10) + Math.max(1, parseInt(g.set.meas) || 4)) / pt.f;
 // fundamental [re, im], H2, H3 and DC of the last nM whole periods (uniform resample, so the DFT bins fall exactly on the harmonics)
 function lsHarm(t, y, f, nM, ppp) {
   const T = 1 / f, t1 = t[t.length - 1], t0 = t1 - nM * T, N = nM * ppp, dt = nM * T / N, out = [];
@@ -2097,8 +2100,8 @@ function simDialog(g, isNew) {
       + `<div class="note">Like harmonic balance in AWR: the source is driven with a sine of each level (or frequency) and the circuit's real non-linear behaviour — clipping, slew rate, compression — is simulated. dBm is the source's available power, Vpk² / (8·Rs). Gain reference “the source” gives the transducer gain Pout − Pavs (needs Rs and a load), or Vout / EMF; a probe gives the voltage gain Out / In, like the AC graph. P1dB is marked on the gain curve.</div>`;
   }
   if (g.ana === "spec") b += `<div class="cols2">${srow("Show as", "s.unit", s.unit, SPEC_U)}${row("Load for dBm (Ω)", "s.rl", s.rl, "50")}${row("Stop frequency", "s.fstop", s.fstop, "auto")}${row("Resolution Δf (Hz)", "s.df", s.df, "auto")}</div>`
-      + `<details class="more"${s.settle || s.dc === "1" || s.lab === "" ? " open" : ""}><summary>Accuracy and display</summary><div class="cols2" style="margin-top:8px">${row("Settling time", "s.settle", s.settle, "auto")}${row("Points / period", "s.ppp", s.ppp, "50")}${row("Range shown (dB)", "s.dyn", s.dyn, "90")}${srow("DC line", "s.dc", s.dc || "", [["", "Hidden"], ["1", "Shown at 0 Hz"]])}${srow("Line labels", "s.lab", s.lab ?? "1", [["1", "Shown on the graph"], ["", "Hidden"]])}</div></details>`
-      + `<div class="note">Runs a transient, waits for the circuit to settle and takes an FFT — so filtering, harmonics and intermodulation of the real circuit are all included. When the tones share a common step (100 MHz and 110 MHz → 10 MHz) the FFT covers whole periods and every line is exact; otherwise a flat-top window is used. Auto: the stop frequency covers all tones, the settling time is at least 20 periods of the lowest tone. dBm = Vrms² / load at the probed node.</div>`;
+      + `<details class="more"${s.settle || s.dc === "1" || s.lab === "" ? " open" : ""}><summary>Accuracy and display</summary><div class="cols2" style="margin-top:8px">${row("Settling time", "s.settle", s.settle, "auto")}${row("Points / period", "s.ppp", s.ppp, "50")}${row("Range shown (dB)", "s.dyn", s.dyn, "90")}${srow("DC line", "s.dc", s.dc || "", [["", "Hidden"], ["1", "Shown"]])}${srow("Line labels", "s.lab", s.lab ?? "1", [["1", "Shown"], ["", "Hidden"]])}</div></details>`
+      + `<div class="note">Runs a transient, waits for the circuit to settle and takes an FFT — so filtering, harmonics and intermodulation of the real circuit are all included. When the tones share a common step (100 MHz and 110 MHz → 10 MHz) the FFT covers whole periods and every line is exact; otherwise a flat-top window is used. Auto: the stop frequency covers all tones, the settling time starts at 20 periods of the lowest tone and is extended until the lines stop moving. dBm = Vrms² / load at the probed node.</div>`;
   b += `</fieldset>`;
   if (g.ana !== "op" && g.ana !== "noise" && g.ana !== "ls") b += `<fieldset class="fs"><legend>Probes to plot</legend>${probeList(g)}</fieldset>`;
   const ports = portList();
@@ -2522,8 +2525,8 @@ function runGraphs(list) {
   setRunBtn(); nextRun();
 }
 function nextRun(relax) {
-  const r = running, j = r.jobs[r.ji], v = j.q[r.vi]; r.sub = ++runId;
-  const lsPt = j.g.ana === "ls";
+  const r = running, j = r.jobs[r.ji], v = j.q[r.vi]; r.sub = ++runId; r.relax = relax || 0;
+  const lsPt = j.g.ana === "ls", spec = j.g.ana === "spec", lvl = +r.relax;
   r.timer = setTimeout(() => {
     if (running !== r || !r.sub) return;
     if (lsPt) {   // one stuck sweep point: restart the engine, retry it once with standard tolerances, then skip it — the sweep goes on
@@ -2532,15 +2535,23 @@ function nextRun(relax) {
       r.resume = () => { if (running !== r) return; if (relax) { r.vi++; if (r.vi < j.q.length) nextRun(); else { finishJob(j); r.ji++; r.vi = 0; if (r.ji < r.jobs.length) nextRun(); else finishAll(); } } else nextRun(true); };
       restartWorker(); return;
     }
+    if (spec && lvl < SPEC_OPT.length - 1) { r.sub = 0; r.resume = () => { if (running === r) nextRun(lvl + 1); }; restartWorker(); return; }   // stuck: next solver settings
     j.errs.set(j.g.ana === "spec" ? "Timed out (240 s): engine restarted. Use a coarser resolution or a shorter settling time." : "Timed out (90 s): engine restarted.", 1); r.aborted = true; finishAll(); restartWorker();
-  }, lsPt ? (relax ? 40000 : 25000) : j.g.ana === "spec" ? 240000 : 90000);
+  }, lsPt ? (relax ? 40000 : 25000) : spec ? (lvl < SPEC_OPT.length - 1 ? Math.max(45000, Math.min(180000, (v.nl.plan ? v.nl.plan.steps : 0) * 1.5)) : 240000) : 90000);
   $("#simstat").textContent = `${j.g.name}: running${j.q.length > 1 ? ` ${r.vi + 1}/${j.q.length}` : ""}${v.pt ? ` · ${fmtX(v.pt.x, j.g.set.mode === "freq" ? "lsf" : j.g.set.unit === "dBm" ? "lspd" : "lspv")}` : ""}…`;
   setGraphBusy(j.g.id, true);
-  worker.postMessage({ type: "run", id: r.sub, netlist: relax ? v.nl.txt.replace(/^\.options reltol=1e-6 vntol=1e-9$/m, ".options reltol=1e-4") : v.nl.txt });
+  worker.postMessage({ type: "run", id: r.sub, netlist: spec ? v.nl.txt.replace(SPEC_OPT[0], SPEC_OPT[lvl]) : relax ? v.nl.txt.replace(/^\.options reltol=1e-6 vntol=1e-9$/m, +relax > 1 ? ".options reltol=1e-3" : ".options reltol=1e-4") : v.nl.txt });
 }
 function stopSim() { if (!running) return; clearTimeout(running.timer); running.jobs[running.ji].errs.set("Stopped by user.", 1); running.aborted = true; finishAll(); restartWorker(); toast("Simulation stopped."); }
 function onPart(m) {
   const r = running, j = r.jobs[r.ji]; clearTimeout(r.timer); r.sub = 0; j.ms += m.ms || 0;
+  { // a transient that stopped early ("Timestep too small") is no basis for a spectrum or a compression point: retry with easier settings, never use the partial data
+    const q = j.q[r.vi], a = j.g.ana, end = a === "spec" ? q.nl.plan.Ts + q.nl.plan.Tm : a === "ls" ? lsEnd(j.g, q.pt) : 0, t = m.result && m.result.cols[0].re, short = end > 0 && !(t && t.length > 8 && t[t.length - 1] >= end * (1 - 1e-6));
+    if (short && !m.fatal) {
+      if (+r.relax < 2) { nextRun(+r.relax + 1); return; }
+      m = { ...m, result: null };
+    } else if (a === "spec" && r.relax && !m.fatal) { const w = "solved with standard tolerances (the tight ones did not converge) — very weak lines, below about −80 dBc, may be less exact"; j.errs.set(w, (j.errs.get(w) || 0) + 1); }
+  }
   (m.errors || []).forEach(e => j.errs.set(e, (j.errs.get(e) || 0) + 1));
   if (m.fatal) { j.errs.set("ngspice hit a fatal error and was restarted — usually a malformed or incompatible model line.", 1); r.aborted = true; finishAll(); restartWorker(); return; }
   if (m.result && j.g.ana === "ls") {   // keep only the harmonics of this sweep point
@@ -2550,9 +2561,13 @@ function onPart(m) {
       j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, pi: q.pi, met: { x: q.pt.x, amp: q.pt.amp, o1: ho[0], o2: Math.hypot(...ho[1]), o3: Math.hypot(...ho[2]), i1: hi ? hi[0] : [0, -q.pt.amp] } }); }
     else j.errs.set(`no data for ${!vo ? ls.out : ls.inp}`, (j.errs.get(`no data for ${!vo ? ls.out : ls.inp}`) || 0) + 1);
   } else if (m.result && j.g.ana === "spec") {   // keep only the spectra
-    const q = j.q[r.vi], sc = specCols(m.result.cols, j.tm.map, q.nl.plan);
+    const q = j.q[r.vi], sc = specCols(m.result.cols, j.tm.map, q.nl.plan), P = q.nl.plan;
+    if (sc.drift > .1 && !String(j.g.set.settle || "").trim()) {   // automatic settling time was too short for this circuit: wait 4× longer and measure again
+      const P2 = { ...P, Ts: P.Ts * 4 }; P2.steps = Math.ceil((P2.Ts + P2.Tm) / P2.dt);
+      if (P2.steps <= 1.5 * SPEC_MAX && (m.ms || 0) * 4 < 120000) { q.nl = { ...q.nl, plan: P2, txt: q.nl.txt.replace(specTran(P), specTran(P2)) }; nextRun(r.relax); return; }
+    }
     if (sc.x.length) { j.runs.push({ label: q.label, nominal: !!q.nominal, vi: q.vi, dr: null, plan: q.nl.plan, drift: sc.drift, r: { cols: sc.cols, numPoints: sc.x.length } });
-      if (sc.drift > .1) { const w = `the circuit had not settled (lines still move by ${sc.drift < 20 ? sc.drift.toFixed(1) + " dB" : "more than 20 dB"}) — increase the settling time in the settings`; j.errs.set(w, (j.errs.get(w) || 0) + 1); } }
+      if (sc.drift > .1) { const w = `the circuit had not settled (lines still move by ${sc.drift < 20 ? sc.drift.toFixed(1) + " dB" : "more than 20 dB"}) — ${String(j.g.set.settle || "").trim() ? "increase the settling time in the settings, or leave it on auto" : "even after a longer wait; set a longer settling time or a coarser resolution"}`; j.errs.set(w, (j.errs.get(w) || 0) + 1); } }
     else j.errs.set("error: no data for the probes", 1);
   } else if (m.result) j.runs.push({ label: j.q[r.vi].label, nominal: !!j.q[r.vi].nominal, vi: j.q[r.vi].vi, dr: j.q[r.vi].dr, r: m.result });
   r.vi++;
@@ -2566,7 +2581,7 @@ function finishJob(j) {
   j.q[0].nl.warns.forEach(w => lines.push(["wrn", `${g.name}: ${w}`])); j.tm.warn.forEach(w => lines.push(["wrn", `${g.name}: ${w}`]));
   j.errs.forEach((n, e) => lines.push([/error|singular|failed|unknown|interrupted|can't find|fatal|timed out/i.test(e) ? "err" : "wrn", `${g.name}: ${e}${n > 1 ? `  (×${n})` : ""}`]));
   j.lines = lines;
-  if (!j.runs.length) { if (g.ana === "op") { opRes = null; render(); } RES[g.id] = { failed: true, msg: [...j.errs.keys()].find(e => /error|fatal|timed|stopped/i.test(e)) || "The simulation produced no data." }; drawGraph(g.id); return; }
+  if (!j.runs.length) { if (g.ana === "op") { opRes = null; render(); } RES[g.id] = { failed: true, msg: (k => k.some(e => /timestep too small|singular|no convergence|iteration limit/i.test(e)) ? `The simulation did not converge. ${k.find(e => /timestep too small|singular|no convergence|iteration limit/i.test(e)).replace(/^doAnalyses:\s*/, "")}` : k.find(e => /error|fatal|timed|stopped|aborted/i.test(e)))([...j.errs.keys()]) || "The simulation produced no data." }; drawGraph(g.id); return; }
   if (g.ana === "ls") { finishLS(j); return; }
   const kind = g.ana;
   const byV = new Map(); j.runs.forEach(x => { if (!byV.has(x.vi)) byV.set(x.vi, []); byV.get(x.vi).push(x); });
@@ -2745,7 +2760,7 @@ function plotCanvas(cv, W, H, dpr, g, res, st, pal) {
   if (pal === PRINTPAL) { c.fillStyle = "#fff"; c.fillRect(0, 0, W, H); }
   const ink = pal.ink, mut = pal.mut, gridC = pal.grid, panel = pal.panel, acc = pal.acc;
   const k = res.kind, logx = isLogX(k) && !(g.ui && g.ui.xlin), runs = res.runs;
-  const X0 = Math.min(...runs.map(r => r.x[0])), X1 = Math.max(...runs.map(r => r.x[r.x.length - 1]));
+  const X1 = Math.max(...runs.map(r => r.x[r.x.length - 1])), X0 = k === "spec" ? -0.012 * X1 : Math.min(...runs.map(r => r.x[0]));   // spectrum: a little room so the DC line is not hidden by the axis
   if (!st.pview) st.pview = { x0: X0, x1: X1 };
   const pv = st.pview;
   const has = (rs, m) => m.v.startsWith("s:") ? !!sCol(rs.runs[0], m.v) : m.v.startsWith("nf:") ? rs.runs[0].cols.has("inoise_spectrum") : rs.runs[0].cols.has(m.v);
